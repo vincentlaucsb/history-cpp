@@ -7,8 +7,9 @@
 #include <random>
 #ifdef _WIN32
 #define NOMINMAX
-#include <psapi.h>
 #include <windows.h>
+
+#include <psapi.h>
 #else
 #include <sys/resource.h>
 #endif
@@ -124,3 +125,4 @@ int main(int argc, char **argv) {
             << store->io << " " << total << " " << db << " " << wal << " "
             << rss << std::endl;
 }
+
