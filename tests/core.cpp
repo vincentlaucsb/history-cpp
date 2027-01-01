@@ -1,4 +1,4 @@
-#include <async/awaitable_get.h>
+#include "contract.hpp"
 #include <async/task_completion_source.h>
 #include <cassert>
 #include <history/history.hpp>
@@ -8,18 +8,40 @@ struct Delayed : Storage {
   Store inner = memory_store();
   async::task_completion_source<void> gate;
   bool delay = false;
+  bool payload = false, fail = false;
   Task<Object> read(std::string k) override {
-    if (delay) {
+    if (delay && (!payload || k != "catalog")) {
       delay = false;
       co_await gate.task();
     }
     co_return co_await inner->read(k);
   }
   Task<void> apply(Batch b, Cancel c) override {
-    return inner->apply(std::move(b), c);
+    if (fail)
+      co_return std::unexpected(Error::storage);
+    co_return co_await inner->apply(std::move(b), c);
   }
 };
 int main() {
+  auto mem = memory_store();
+  contract::check(mem, mem);
+  auto race = std::make_shared<Delayed>();
+  Document r(race, "r");
+  auto v = awaitable_get(r.commit("first")).value();
+  race->payload = race->delay = true;
+  auto reading = r.restore(v.id);
+  race->fail = true;
+  assert(awaitable_get(r.retain_last(0)).error() == Error::storage);
+  race->fail = false;
+  assert(awaitable_get(r.restore(v.id)) == "first");
+  assert(awaitable_get(r.commit("next")));
+  race->gate.set_value();
+  assert(awaitable_get(reading).error() == Error::conflict);
+  assert(awaitable_get(
+      race->inner->apply({2, {}, {"p" + std::to_string(v.payload)}})));
+  assert(awaitable_get(r.restore(v.id)).error() == Error::corrupt);
+  assert(awaitable_get(race->inner->apply({3, {{"catalog", "HST2"}}})));
+  assert(awaitable_get(r.commit("x")).error() == Error::format);
   auto s = std::make_shared<Delayed>();
   auto doc = awaitable_get(open_document(s, "a")).value();
   assert(awaitable_get(doc.list())->empty());
