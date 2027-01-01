@@ -125,4 +125,3 @@ int main(int argc, char **argv) {
             << store->io << " " << total << " " << db << " " << wal << " "
             << rss << std::endl;
 }
-
