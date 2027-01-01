@@ -29,7 +29,22 @@ Result<Observation> metadata(const fs::path &p) {
   }
   BY_HANDLE_FILE_INFORMATION m{};
   auto ok = GetFileInformationByHandle(h, &m);
+  FILE_BASIC_INFO basic{};
+  if (GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic)))
+    o.change_stamp = basic.ChangeTime.QuadPart;
+  // Use the on-disk spelling. Never fold case on a case-sensitive directory.
+  std::wstring resolved(32768, 0);
+  auto length =
+      GetFinalPathNameByHandleW(h, resolved.data(), DWORD(resolved.size()), 0);
   CloseHandle(h);
+  if (length && length < resolved.size()) {
+    resolved.resize(length);
+    if (resolved.starts_with(LR"(\\?\)") && resolved.size() > 5 &&
+        resolved[5] == L':') {
+      auto spelling = fs::path(resolved.substr(4)).u8string();
+      o.path.assign(spelling.begin(), spelling.end());
+    }
+  }
   if (!ok || (m.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
     return std::unexpected(Error::unavailable);
   if (m.nFileIndexLow || m.nFileIndexHigh)
@@ -49,6 +64,12 @@ Result<Observation> metadata(const fs::path &p) {
   if (st.st_ino)
     o.identity = std::to_string(st.st_dev) + "/" + std::to_string(st.st_ino);
   o.multiple_links = st.st_nlink != 1;
+#ifdef __APPLE__
+  auto changed = st.st_ctimespec;
+#else
+  auto changed = st.st_ctim;
+#endif
+  o.change_stamp = std::int64_t(changed.tv_sec) * 1000000000 + changed.tv_nsec;
 #endif
   o.mtime = fs::last_write_time(path, ec).time_since_epoch().count();
   if (ec)

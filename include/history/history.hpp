@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <async/task.h>
+#include <compare>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -8,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 namespace history {
 using Bytes = std::string;

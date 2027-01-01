@@ -7,6 +7,7 @@ struct Observation {
   std::int64_t mtime{};
   bool multiple_links = false;
   Bytes bytes;
+  std::int64_t change_stamp{}; // stability within one observation only
   bool operator==(const Observation &) const = default;
 };
 enum class Follow { automatic, suggest, off, separate };

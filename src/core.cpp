@@ -254,6 +254,8 @@ Result<void> encode(Catalog &c, Batch &b, Revision &r, Compression codec,
 }
 Task<Revision> append(Store s, DocumentId key, Compression codec, Bytes bytes,
                       Info info, Cancel cancel) {
+  if (codec && !codec->code())
+    co_return std::unexpected(Error::codec);
   if (bytes.size() > max_size || key.empty())
     co_return std::unexpected(Error::limit);
   auto c = co_await load(s);

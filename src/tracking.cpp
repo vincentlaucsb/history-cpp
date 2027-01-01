@@ -70,6 +70,13 @@ Task<Resolution> resolve(Store store, Observation o, Observe observe,
           matches.push_back(&d);
       }
     }
+    // A normalized observation at the new spelling can be a case-only rename.
+    auto gone = [&](const Result<Observation> &prev) {
+      if (!prev)
+        return prev.error() == Error::missing_file;
+      return prev->path == o.path && *prev == o;
+    };
+    bool verifiedMissing = false;
     for (auto d : matches) {
       if (!observe) {
         review.candidates.push_back(d->id);
@@ -80,18 +87,20 @@ Task<Resolution> resolve(Store store, Observation o, Observe observe,
           !o.multiple_links && old->identity == d->identity &&
           old->identity != o.identity)
         continue;
+      verifiedMissing = gone(old);
       review.candidates.push_back(d->id);
     }
     if (review.candidates.size() > 1 || o.multiple_links)
       co_return review;
     if (!review.candidates.empty()) {
       auto &d = c->docs.at(review.candidates.front());
-      if (!observe || o.identity.empty() || o.identity != d.identity ||
-          d.revisions.empty() || d.revisions.back().content != hash ||
+      if (!verifiedMissing || !observe || o.identity.empty() ||
+          o.identity != d.identity || d.revisions.empty() ||
+          d.revisions.back().content != hash ||
           d.revisions.back().info.origin == Origin::pending)
         co_return review;
       auto missing = co_await observe(d.path);
-      if (missing || missing.error() != Error::missing_file)
+      if (!gone(missing))
         co_return review;
       review.evidence = "same file ID and fingerprint, previous path missing";
       if (opts.follow == Follow::suggest)
@@ -104,8 +113,7 @@ Task<Resolution> resolve(Store store, Observation o, Observe observe,
       }
       auto again = co_await observe(o.path);
       missing = co_await observe(d.path);
-      if (!again || *again != o || missing ||
-          missing.error() != Error::missing_file)
+      if (!again || *again != o || !gone(missing))
         co_return std::unexpected(Error::conflict);
       bind_path(d, o);
       auto result = ready(store, d, opts.codec, Decision::reconnected,
