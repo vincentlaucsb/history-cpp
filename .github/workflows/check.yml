@@ -1,0 +1,37 @@
+name: Local history
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DHISTORY_SQLITE=ON -DHISTORY_FILESYSTEM=ON -DHISTORY_ZSTD=ON
+      - run: cmake --build build --config Release --parallel 3
+      - run: ctest --test-dir build -C Release --output-on-failure
+      - run: cmake -S examples/consumer -B build-min
+      - run: cmake --build build-min --config Release
+  wasm:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+      - run: |
+          cmake -S . -B build -DHISTORY_ZSTD=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target exchange --parallel 3
+          git clone https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          git -C "$RUNNER_TEMP/emsdk" checkout 298ea18bebd6e65c45e35e39755c989a90058c77
+          "$RUNNER_TEMP/emsdk/emsdk" install 6.0.0
+          "$RUNNER_TEMP/emsdk/emsdk" activate 6.0.0
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          emcmake cmake -S . -B build-w -DCMAKE_BUILD_TYPE=Release -DHISTORY_ZSTD=ON -DHISTORY_TESTS=OFF
+          cmake --build build-w --parallel 3
+      - run: node wasm/node.mjs build-w/vault.mjs build/exchange
+      - run: npm install --no-save --package-lock=false playwright-core@1.66.1
+      - run: node wasm/browser.mjs build-w
