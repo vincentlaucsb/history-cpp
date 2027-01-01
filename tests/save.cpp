@@ -14,7 +14,15 @@ int main() {
                   std::chrono::steady_clock::now().time_since_epoch().count()));
   fs::create_directory(dir);
   auto run = [&] {
-    auto p = (dir / "a.csv").string();
+    auto parent = dir;
+#if defined(_WIN32) && !defined(ZIP_CASE)
+    auto name = dir.filename().string();
+    name.front() = 'S';
+    auto alias = dir.parent_path() / name;
+    if (fs::exists(alias) && fs::equivalent(alias, dir))
+      parent = alias;
+#endif
+    auto p = (parent / "a.csv").string();
 #ifdef ZIP_CASE
     SaveOptions opts{
         .storage = zip(), .retention = keep_last(3), .track_renames = false};
@@ -26,7 +34,9 @@ int main() {
     Context ctx(opts);
     auto d = awaitable_get(ctx.open(p)).value();
     assert(!fs::exists(p));
-    assert(awaitable_get(d.save(""))->saved);
+    auto created = awaitable_get(d.save("")).value();
+    assert(created.saved && !created.attention);
+    assert(awaitable_get(ctx.open(p)).value().id() == d.id());
     assert(!awaitable_get(d.save(""))->saved);
     Bytes b("x\0\xff", 3);
     assert(awaitable_get(d.save(b))->saved);
@@ -38,8 +48,9 @@ int main() {
     auto next = awaitable_get(ctx.open(p)).value();
     assert(next.baseline() == "abc");
     assert(!awaitable_get(next.restore(rev.id, false)));
-    assert(awaitable_get(next.restore(rev.id, true))->saved);
-    assert(awaitable_get(ctx.open(p))->baseline() == b);
+    auto restored = awaitable_get(next.restore(rev.id, true)).value();
+    assert(restored.saved && !restored.attention);
+    assert(awaitable_get(ctx.open(p)).value().baseline() == b);
     assert(awaitable_get(next.list())->size() == 3);
     assert(!awaitable_get(ctx.update(p, [](auto &) -> Bytes { throw 1; })));
     assert(!awaitable_get(next.save("cancel", {[] { return true; }})));
@@ -52,8 +63,8 @@ int main() {
     auto x = awaitable_get(ctx.open(p)).value(),
          y = awaitable_get(ctx.open(p)).value();
     bool one = false, two = false;
-    std::jthread a([&] { one = bool(awaitable_get(x.save("1850"))); }),
-        c([&] { two = bool(awaitable_get(y.save("200"))); });
+    std::thread a([&] { one = bool(awaitable_get(x.save("1850"))); }),
+                c([&] { two = bool(awaitable_get(y.save("200"))); });
     a.join();
     c.join();
     assert(one != two);

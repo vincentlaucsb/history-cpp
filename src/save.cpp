@@ -228,12 +228,19 @@ void load_database(BoundState &s) {
       throw Error::review;
     s.doc = std::move(match.document);
   } else {
+    auto missing = s.path;
+#ifdef _WIN32
+    // Match the on-disk parent spelling returned by observe_file after
+    // creation, including when TEMP uses a short name or different case.
+    missing = fs::weakly_canonical(s.path.parent_path()) / s.path.filename();
+#endif
+    auto key = utf(missing);
     for (auto &h : wait(histories(s.store)))
-      if (h.path == utf(s.path))
+      if (h.path == key)
         s.doc.emplace(s.store, h.id, s.options.codec);
     if (!s.doc) {
       Observation o;
-      o.path = utf(s.path);
+      o.path = key;
       auto r = wait(resolve(s.store, o, {}, {s.options.codec, Follow::off}));
       s.doc = std::move(r.document);
     }
