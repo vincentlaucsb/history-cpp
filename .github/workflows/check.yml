@@ -38,7 +38,7 @@ jobs:
         run: |
           options=(-DHISTORY_TESTS=ON)
           if [[ "${{ matrix.mode }}" != core ]]; then
-            options+=(-DHISTORY_SQLITE=ON -DHISTORY_ZSTD=ON -DHISTORY_FILESYSTEM=ON)
+            options+=(-DHISTORY_SQLITE=ON -DHISTORY_ZSTD=ON -DHISTORY_FILESYSTEM=ON -DHISTORY_ZIP=ON)
           fi
           if [[ "${{ matrix.mode }}" == sanitizers ]]; then
             export CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"

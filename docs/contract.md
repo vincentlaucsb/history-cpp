@@ -1,5 +1,7 @@
 # Storage and recovery contract
 
+The [file coordinator and portable archives](portable.md) layer separate working-file publication over this low-level contract. ZIP generations are scoped to one document.
+
 ## Writing an adapter
 
 Implement the two virtual methods in [history.hpp](../include/history/history.hpp). See the [delayed forwarding adapter](../tests/core.cpp), [conformance checks](../tests/contract.hpp) and [IndexedDB transaction](../wasm/host.mjs).

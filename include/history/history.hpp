@@ -129,7 +129,7 @@ struct SaveOptions {
   Backend storage;
   Compression codec;
   Keep retention;
-  bool track_renames = true;
+  bool track_renames = storage.kind != Backend::archive;
   bool deduplicate = true;
   bool track_replacements = false;
   bool strict = false;
@@ -145,6 +145,9 @@ struct Write {
   std::function<Result<void>()> publish;
   Origin origin = Origin::local;
 };
+struct StagedFile {
+  std::string path;
+};
 struct BoundState;
 class File {
   std::shared_ptr<BoundState> state;
@@ -152,6 +155,7 @@ class File {
 public:
   explicit File(std::shared_ptr<BoundState> s) : state(std::move(s)) {}
   Task<Outcome> save(Bytes, Write = {}) const;
+  Task<Outcome> save(StagedFile, Write) const;
   Task<Revisions> list() const;
   Task<Bytes> read(Id) const;
   Task<Outcome> restore(Id, bool confirmed, Write = {}) const;
@@ -162,6 +166,12 @@ using Transform =
     std::function<std::optional<Bytes>(const std::optional<Bytes> &)>;
 Task<File> open(std::string path, SaveOptions = {});
 Task<Outcome> save(std::string path, Bytes, SaveOptions = {});
+enum class Candidate { live, backup, staged };
+struct ArchiveCopy {
+  Candidate source;
+  Bytes bytes;
+  bool valid;
+};
 class Context {
   SaveOptions options;
 
@@ -173,6 +183,9 @@ public:
   Task<Outcome> save(std::string path, Bytes b) const {
     return history::save(std::move(path), std::move(b), options);
   }
+  Task<std::vector<ArchiveCopy>> inspect_archives(std::string path) const;
+  Task<Outcome> recover(std::string path, Candidate source,
+                        bool confirmed) const;
   Task<Outcome> update(std::string path, Transform) const;
 };
 } // namespace history

@@ -69,6 +69,34 @@ int main() {
                                                          Error::uncertain);
                                                    }}));
     assert(late && late->saved);
+    auto staged = dir / "staged.csv";
+    std::ofstream(staged) << "proposed";
+    int calls = 0;
+    auto interrupted =
+        awaitable_get(current.save(StagedFile{staged.string()},
+                                   {.cancel =
+                                        [&] {
+                                          if (++calls == 2)
+                                            std::ofstream(staged) << "altered";
+                                          return false;
+                                        },
+                                    .publish = []() -> Result<void> {
+                                      assert(false);
+                                      return {};
+                                    }}));
+    assert(!interrupted && interrupted.error() == Error::conflict);
+#ifdef ZIP_CASE
+    auto archive = dir / ".history" / "a.zip";
+    fs::copy_file(archive, archive.string() + ".next");
+    std::ofstream(archive) << "bad";
+    auto copies = awaitable_get(ctx.inspect_archives(p)).value();
+    assert(copies.size() == 3 && !copies[0].valid && copies[1].valid &&
+           copies[2].valid);
+    assert(!awaitable_get(ctx.open(p))->baseline()->empty());
+    assert(!awaitable_get(ctx.recover(p, Candidate::backup, false)));
+    assert(awaitable_get(ctx.recover(p, Candidate::backup, true))->saved);
+    assert(awaitable_get(ctx.open(p))->baseline() == "ack");
+#endif
   };
   run();
   fs::remove_all(dir);
