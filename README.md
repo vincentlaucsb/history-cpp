@@ -1,4 +1,6 @@
-# history.cpp
+<h1 align="center">
+  <img src="docs/history.svg" alt="history.cpp" width="360">
+</h1>
 
 Local byte-exact snapshots for C++23. Each document has an ordered history in a caller-provided store. Recovery returns owned bytes. The host decides whether to write them.
 
