@@ -21,6 +21,8 @@ using Observe = std::function<Task<Observation>(std::string)>;
 struct Options {
   Compression codec;
   Follow follow = Follow::automatic;
+  // The host treats replacement at the active path as an external observation.
+  bool track_replacements = false;
   // Optional host index hint. Never replaces the full equality check.
   std::function<Fingerprint(std::string_view)> hash = fingerprint;
 };

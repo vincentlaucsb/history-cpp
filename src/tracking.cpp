@@ -42,7 +42,11 @@ Task<Resolution> resolve(Store store, Observation o, Observe observe,
         d.identity.clear();
         continue;
       }
-      if (!d.identity.empty() && d.identity != o.identity) {
+      if (!d.identity.empty() && d.identity != o.identity &&
+          (!opts.track_replacements || o.identity.empty() || o.multiple_links ||
+           std::ranges::any_of(c->docs, [&](auto &pair) {
+             return pair.second.identity == o.identity;
+           }))) {
         review.candidates.push_back(k);
         co_return review;
       }
@@ -72,7 +76,8 @@ Task<Resolution> resolve(Store store, Observation o, Observe observe,
         continue;
       }
       auto old = co_await observe(d->path);
-      if (old && !o.multiple_links && old->identity == d->identity &&
+      if (old && std::ranges::find(d->previous, o.path) == d->previous.end() &&
+          !o.multiple_links && old->identity == d->identity &&
           old->identity != o.identity)
         continue;
       review.candidates.push_back(d->id);
