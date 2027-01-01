@@ -1,24 +1,70 @@
 name: Local history
-on: [push, pull_request]
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
 permissions:
   contents: read
+concurrency:
+  group: history-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   native:
-    strategy:
-      matrix:
-        os: [ubuntu-24.04, windows-latest]
+    name: ${{ matrix.os }} / ${{ matrix.mode }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+        mode: [full]
+        include:
+          - os: ubuntu-24.04
+            mode: core
+          - os: ubuntu-24.04
+            mode: sanitizers
+    env:
+      ASAN_OPTIONS: detect_leaks=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DHISTORY_SQLITE=ON -DHISTORY_FILESYSTEM=ON -DHISTORY_ZSTD=ON
-      - run: cmake --build build --config Release --parallel 3
-      - run: ctest --test-dir build -C Release --output-on-failure
-      - run: cmake -S examples/consumer -B build-min
-      - run: cmake --build build-min --config Release
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Configure
+        shell: bash
+        run: |
+          options=(-DHISTORY_TESTS=ON)
+          if [[ "${{ matrix.mode }}" != core ]]; then
+            options+=(-DHISTORY_SQLITE=ON -DHISTORY_ZSTD=ON -DHISTORY_FILESYSTEM=ON)
+          fi
+          if [[ "${{ matrix.mode }}" == sanitizers ]]; then
+            export CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+            export CXXFLAGS="$CFLAGS"
+            options+=(-DCMAKE_BUILD_TYPE=Debug)
+          else
+            options+=(-DCMAKE_BUILD_TYPE=Release)
+          fi
+          cmake -S . -B build "${options[@]}"
+      - run: cmake --build build --config ${{ matrix.mode == 'sanitizers' && 'Debug' || 'Release' }} --parallel 2
+      - run: ctest --test-dir build -C ${{ matrix.mode == 'sanitizers' && 'Debug' || 'Release' }} --output-on-failure --no-tests=error --timeout 300
+      - name: Check downstream core-only defaults
+        if: matrix.mode == 'full'
+        shell: bash
+        run: |
+          cmake -S examples/consumer -B downstream -DCMAKE_BUILD_TYPE=Release
+          cmake --build downstream --config Release --parallel 2
+          if [[ "$RUNNER_OS" == Windows ]]; then ./downstream/Release/minimal.exe; else ./downstream/minimal; fi
+
   wasm:
     runs-on: ubuntu-24.04
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24

@@ -13,7 +13,7 @@ inline void check(Store a, Store b) {
   Batch initial{0, {{"a", ""}, {"b", Bytes("b\0", 2)}}};
   std::barrier start(2);
   Result<void> first;
-  std::jthread worker([&] {
+  std::thread worker([&] {
     start.arrive_and_wait();
     first = awaitable_get(a->apply(initial));
   });
