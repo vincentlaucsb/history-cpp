@@ -1,0 +1,17 @@
+<!doctype html><meta charset="utf-8"><title>Local workbook recovery</title>
+<output>Opening local history…</output>
+<script type="module">
+const worker = new Worker('./worker.mjs',{type:'module'});
+let id=0;
+const requests=new Map();
+worker.onmessage=({data})=>{
+  requests.get(data.id)(data.value);
+  requests.delete(data.id);
+  window.heap=data.heap;
+};
+window.run=(op,arg)=>new Promise(resolve=>{
+  requests.set(++id,resolve);
+  worker.postMessage({id,op,arg});
+});
+document.querySelector('output').textContent=JSON.stringify(await run('list'));
+</script>
