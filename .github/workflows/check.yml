@@ -81,3 +81,4 @@ jobs:
       - run: node wasm/node.mjs build-w/vault.mjs build/exchange
       - run: npm install --no-save --package-lock=false playwright-core@1.66.1
       - run: node wasm/browser.mjs build-w
+      - run: bash tests/public/check.sh
