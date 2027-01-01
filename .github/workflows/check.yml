@@ -76,7 +76,7 @@ jobs:
           "$RUNNER_TEMP/emsdk/emsdk" install 6.0.0
           "$RUNNER_TEMP/emsdk/emsdk" activate 6.0.0
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
-          emcmake cmake -S . -B build-w -DCMAKE_BUILD_TYPE=Release -DHISTORY_ZSTD=ON -DHISTORY_TESTS=OFF
+          emcmake cmake -S . -B build-w -DCMAKE_BUILD_TYPE=Release -DHISTORY_ZSTD=ON -DHISTORY_ZIP=ON -DHISTORY_TESTS=OFF
           cmake --build build-w --parallel 3
       - run: node wasm/node.mjs build-w/vault.mjs build/exchange
       - run: npm install --no-save --package-lock=false playwright-core@1.66.1
