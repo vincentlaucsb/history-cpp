@@ -1,0 +1,88 @@
+name: History checks
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: history-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: ${{ matrix.os }} / ${{ matrix.mode }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+        mode: [full]
+        include:
+          - os: ubuntu-24.04
+            mode: core
+          - os: ubuntu-24.04
+            mode: sanitizers
+    env:
+      ASAN_OPTIONS: detect_leaks=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Configure
+        shell: bash
+        run: |
+          options=(-DHISTORY_TESTS=ON)
+          if [[ "${{ matrix.mode }}" != core ]]; then
+            options+=(-DHISTORY_SQLITE=ON -DHISTORY_ZSTD=ON -DHISTORY_FILESYSTEM=ON)
+          fi
+          if [[ "${{ matrix.mode }}" == sanitizers ]]; then
+            export CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+            export CXXFLAGS="$CFLAGS"
+            options+=(-DCMAKE_BUILD_TYPE=Debug)
+          else
+            options+=(-DCMAKE_BUILD_TYPE=Release)
+          fi
+          cmake -S . -B build "${options[@]}"
+      - run: cmake --build build --config ${{ matrix.mode == 'sanitizers' && 'Debug' || 'Release' }} --parallel 2
+      - run: ctest --test-dir build -C ${{ matrix.mode == 'sanitizers' && 'Debug' || 'Release' }} --output-on-failure --no-tests=error --timeout 300
+      - name: Check downstream core-only defaults
+        if: matrix.mode == 'core'
+        run: |
+          cmake -S examples/consumer -B downstream -DCMAKE_BUILD_TYPE=Release
+          cmake --build downstream --parallel 2
+          ./downstream/minimal
+
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build native exchange fixture
+        run: |
+          cmake -S . -B native -DCMAKE_BUILD_TYPE=Release -DHISTORY_TESTS=ON -DHISTORY_ZSTD=ON
+          cmake --build native --target exchange --parallel 2
+      - name: Build worker module
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+          git clone --depth 1 --branch 6.0.0 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          cd "$RUNNER_TEMP/emsdk"
+          ./emsdk install 6.0.0
+          ./emsdk activate 6.0.0
+          source ./emsdk_env.sh
+          cd "$GITHUB_WORKSPACE"
+          emcmake cmake -S . -B build-w -G Ninja -DCMAKE_BUILD_TYPE=Release -DHISTORY_TESTS=OFF -DHISTORY_ZSTD=ON
+          cmake --build build-w --parallel 2
+      - name: Node vault and two-way native exchange
+        run: node wasm/node.mjs build-w/vault.mjs native/exchange
+      - name: Chrome worker persistence
+        run: |
+          npm install --ignore-scripts --no-save --package-lock=false playwright-core@1.66.1
+          node wasm/browser.mjs build-w
