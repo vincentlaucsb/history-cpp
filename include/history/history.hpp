@@ -28,7 +28,10 @@ enum class Error {
   cancelled,
   unavailable,
   review,
-  limit
+  limit,
+  incompatible,
+  uncertain,
+  declined
 };
 template <class T> using Result = std::expected<T, Error>;
 template <class T> using Task = async::task<Result<T>>;
@@ -105,4 +108,71 @@ public:
   Task<void> retain_last(size_t, Cancel = {}) const;
 };
 Task<Document> open_document(Store, DocumentId, Compression = {});
+} // namespace history
+namespace history {
+Compression zstd(bool references = true, bool long_distance = false);
+struct Backend {
+  enum Kind { automatic, database, archive } kind = automatic;
+  std::string location;
+};
+inline Backend zip(std::string root = {}) {
+  return {Backend::archive, std::move(root)};
+}
+inline Backend sqlite(std::string db) {
+  return {Backend::database, std::move(db)};
+}
+struct Keep {
+  size_t count = 30;
+};
+inline Keep keep_last(size_t count) { return {count}; }
+struct SaveOptions {
+  Backend storage;
+  Compression codec;
+  Keep retention;
+  bool track_renames = true;
+  bool deduplicate = true;
+  bool track_replacements = false;
+  bool strict = false;
+};
+struct Outcome {
+  bool saved = false;
+  std::optional<Error> attention;
+};
+struct Write {
+  Cancel cancel;
+  // Synchronous host replacement, under the native writer lock after
+  // revalidation.
+  std::function<Result<void>()> publish;
+  Origin origin = Origin::local;
+};
+struct BoundState;
+class File {
+  std::shared_ptr<BoundState> state;
+
+public:
+  explicit File(std::shared_ptr<BoundState> s) : state(std::move(s)) {}
+  Task<Outcome> save(Bytes, Write = {}) const;
+  Task<Revisions> list() const;
+  Task<Bytes> read(Id) const;
+  Task<Outcome> restore(Id, bool confirmed, Write = {}) const;
+  const DocumentId &id() const;
+  const std::optional<Bytes> &baseline() const;
+};
+using Transform =
+    std::function<std::optional<Bytes>(const std::optional<Bytes> &)>;
+Task<File> open(std::string path, SaveOptions = {});
+Task<Outcome> save(std::string path, Bytes, SaveOptions = {});
+class Context {
+  SaveOptions options;
+
+public:
+  explicit Context(SaveOptions o = {}) : options(std::move(o)) {}
+  Task<File> open(std::string path) const {
+    return history::open(std::move(path), options);
+  }
+  Task<Outcome> save(std::string path, Bytes b) const {
+    return history::save(std::move(path), std::move(b), options);
+  }
+  Task<Outcome> update(std::string path, Transform) const;
+};
 } // namespace history
