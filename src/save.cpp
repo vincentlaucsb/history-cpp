@@ -119,7 +119,7 @@ void protect(const fs::path &path, const fs::path &store) {
   if (p == target || name.find(".history-") != std::string::npos ||
       (fs::exists(path) && fs::exists(store) && fs::equivalent(path, store)))
     throw Error::incompatible;
-  for (auto &part : p)
+  for (const auto &part : p)
     if (part == ".history")
       throw Error::incompatible;
   if (fs::is_symlink(store.parent_path()) || fs::is_symlink(store) ||
