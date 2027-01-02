@@ -60,6 +60,7 @@ class Buffer final : public std::streambuf {
         if (expected && actual != *expected)
           throw Error::corrupt;
         source->verified(actual);
+        source.reset();
         metrics::add(&metrics::Counts::verifications);
         complete = true;
       }
@@ -69,6 +70,7 @@ class Buffer final : public std::streambuf {
     } catch (...) {
       failure = Error::storage;
     }
+    source.reset();
     owner->setstate(std::ios::badbit);
     return 0;
   }

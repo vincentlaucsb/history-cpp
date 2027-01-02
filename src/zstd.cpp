@@ -1,10 +1,75 @@
+#include "reader.hpp"
 #include <algorithm>
 #include <bit>
 #include <history/zstd.hpp>
 #include <zstd.h>
 namespace history {
 namespace {
-struct Frames final : Codec {
+#ifndef __EMSCRIPTEN__
+struct Decoder final : detail::Source {
+  detail::ReaderPtr source;
+  Bytes base;
+  std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> ctx{ZSTD_createDCtx(),
+                                                           ZSTD_freeDCtx};
+  std::array<char, detail::chunk> encoded;
+  ZSTD_inBuffer input{encoded.data(), 0, 0};
+  bool done = false;
+  size_t allocated = 0;
+  Decoder(detail::ReaderPtr src, Bytes prefix, Id size)
+      : source(std::move(src)), base(std::move(prefix)) {
+    if (!ctx ||
+        ZSTD_isError(
+            ZSTD_DCtx_setParameter(ctx.get(), ZSTD_d_windowLogMax, 29)) ||
+        ZSTD_isError(ZSTD_DCtx_refPrefix(ctx.get(), base.data(), base.size())))
+      throw Error::codec;
+    refill();
+    if (ZSTD_getFrameContentSize(input.src, input.size) != size)
+      throw Error::corrupt;
+  }
+  void refill() {
+    input.size = source->read(encoded.data(), encoded.size());
+    input.pos = 0;
+  }
+  size_t read(char *out, size_t n) override {
+    ZSTD_outBuffer output{out, n, 0};
+    while (!done && output.pos < n) {
+      if (input.pos == input.size)
+        refill();
+      auto before = input.pos, produced = output.pos;
+      auto rc = ZSTD_decompressStream(ctx.get(), &output, &input);
+      if (ZSTD_isError(rc))
+        throw Error::corrupt;
+#ifdef HISTORY_METRICS
+      if (auto bytes = ZSTD_sizeof_DCtx(ctx.get()); bytes > allocated) {
+        metrics::add(&metrics::Counts::window_bytes, bytes - allocated);
+        allocated = bytes;
+      }
+#endif
+      if (!rc) {
+        char tail;
+        if (input.pos != input.size || source->read(&tail, 1))
+          throw Error::corrupt;
+        done = true;
+      } else if (input.pos == before && output.pos == produced)
+        throw Error::corrupt;
+    }
+    metrics::add(&metrics::Counts::decoded_bytes, output.pos);
+    return output.pos;
+  }
+};
+#endif
+struct Frames final : Codec
+#ifndef __EMSCRIPTEN__
+    ,
+                      detail::StreamingCodec
+#endif
+{
+#ifndef __EMSCRIPTEN__
+  detail::ReaderPtr decoder(detail::ReaderPtr src, Bytes base,
+                            Id size) const override {
+    return std::make_unique<Decoder>(std::move(src), std::move(base), size);
+  }
+#endif
   bool refs, ldm;
   Frames(bool r, bool l) : refs(r), ldm(l) {}
   unsigned code() const override { return 1; }

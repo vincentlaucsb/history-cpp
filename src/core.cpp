@@ -1,6 +1,7 @@
 #include "internal.hpp"
 #include <algorithm>
 #include <chrono>
+#include <history/metrics.hpp>
 #include <mutex>
 #include <set>
 #include <xxhash.h>
@@ -217,10 +218,15 @@ Task<Bytes> decode(Store s, Compression codec, Id token, Revision r,
     co_return std::unexpected(Error::conflict);
   if (!obj->value || obj->value->size() != r.encoded_size)
     co_return std::unexpected(Error::corrupt);
+  metrics::add(&metrics::Counts::entries);
   Result<Bytes> raw = r.codec ? codec->decode(*obj->value, base, r.content.size)
                               : Result<Bytes>(std::move(*obj->value));
   if (raw && fingerprint(*raw) != r.content)
     co_return std::unexpected(Error::corrupt);
+  if (raw) {
+    metrics::add(&metrics::Counts::decoded_bytes, raw->size());
+    metrics::add(&metrics::Counts::verifications);
+  }
   co_return raw;
 }
 Task<Bytes> restore(Store s, Compression codec, const Entry &d, Id token,

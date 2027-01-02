@@ -1,10 +1,13 @@
+#include "reader.hpp"
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <algorithm>
 #include <history/sqlite.hpp>
 #include <mutex>
+#include <sqlite3.h>
 namespace history {
 namespace {
-Error translate(const SQLite::Exception &e) {
-  switch (e.getErrorCode() & 255) {
+Error translate(int code) {
+  switch (code & 255) {
   case 5:
   case 6:
     return Error::busy;
@@ -15,9 +18,72 @@ Error translate(const SQLite::Exception &e) {
     return Error::storage;
   }
 }
-struct Sqlite final : Storage {
+Error translate(const SQLite::Exception &e) {
+  return translate(e.getErrorCode());
+}
+struct Sqlite final : Storage
+#ifndef __EMSCRIPTEN__
+    ,
+                      detail::BlobStore,
+                      std::enable_shared_from_this<Sqlite>
+#endif
+{
   std::mutex lock;
   SQLite::Database db;
+#ifndef __EMSCRIPTEN__
+  // A long-lived incremental blob pins a read transaction. With a rollback
+  // journal this would prevent saves until every preview was closed. Instead
+  // each chunk pins its own transaction and checks the original generation.
+  struct Blob final : detail::Source {
+    std::shared_ptr<Sqlite> store;
+    Id token;
+    std::string key;
+    int size, pos = 0;
+    Blob(std::shared_ptr<Sqlite> owner, Id generation, const Revision &r)
+        : store(std::move(owner)), token(generation),
+          key("p" + std::to_string(r.payload)), size(int(r.encoded_size)) {
+      fetch(nullptr, 0);
+    }
+    void fetch(char *out, int n) try {
+      std::lock_guard guard(store->lock);
+      SQLite::Statement q(
+          store->db, "SELECT token,objects.rowid,length(v),typeof(v) "
+                     "FROM state LEFT JOIN objects ON k=? WHERE state.id=1");
+      q.bind(1, key);
+      if (!q.executeStep())
+        throw Error::corrupt;
+      if (Id(q.getColumn(0).getInt64()) != token)
+        throw Error::conflict;
+      if (q.getColumn(3).getString() != "blob" ||
+          q.getColumn(2).getInt64() != size)
+        throw Error::corrupt;
+      if (!n)
+        return;
+      sqlite3_blob *handle{};
+      int rc = sqlite3_blob_open(store->db.getHandle(), "main", "objects", "v",
+                                 q.getColumn(1).getInt64(), 0, &handle);
+      if (rc != SQLITE_OK)
+        throw translate(rc);
+      rc = sqlite3_blob_read(handle, out, n, pos);
+      int close = sqlite3_blob_close(handle);
+      if (rc != SQLITE_OK || close != SQLITE_OK)
+        throw translate(rc != SQLITE_OK ? rc : close);
+      metrics::add(&metrics::Counts::blob_bytes, n);
+      pos += n;
+    } catch (const SQLite::Exception &e) {
+      throw translate(e);
+    }
+    size_t read(char *out, size_t n) override {
+      n = std::min(n, size_t(size - pos));
+      if (n)
+        fetch(out, int(n));
+      return n;
+    }
+  };
+  detail::ReaderPtr open_blob(Id token, const Revision &r) override {
+    return std::make_unique<Blob>(shared_from_this(), token, r);
+  }
+#endif
   Sqlite(const std::string &path, bool create)
       : db(path, SQLite::OPEN_READWRITE | (create ? SQLite::OPEN_CREATE : 0),
            500) {
@@ -68,6 +134,10 @@ struct Sqlite final : Storage {
       o.value.emplace();
       if (v.getBytes())
         o.value->assign(static_cast<const char *>(v.getBlob()), v.getBytes());
+      if (key == "catalog")
+        metrics::add(&metrics::Counts::metadata_reads);
+      else
+        metrics::add(&metrics::Counts::blob_bytes, o.value->size());
     }
     return o;
   }
