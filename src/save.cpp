@@ -1,4 +1,7 @@
 #include "archive.hpp"
+#include "internal.hpp"
+#include "native.hpp"
+#include <algorithm>
 #include <async/awaitable_get.h>
 #include <chrono>
 #include <cstdio>
@@ -8,25 +11,43 @@
 #include <mutex>
 #include <random>
 #include <thread>
-#ifdef _WIN32
-#define NOMINMAX
-#include <windows.h>
-#endif
 namespace history {
 namespace fs = std::filesystem;
 using namespace portable;
-struct BoundState {
+struct Baseline {
+  std::mutex lock;
+  std::optional<Fingerprint> strong;
+  void verify(Fingerprint f) {
+    std::lock_guard guard(lock);
+    if (strong && *strong != f)
+      throw Error::conflict;
+    strong = f;
+  }
+};
+struct Binding {
   detail::Settings options;
   fs::path path, archive;
-  std::optional<Bytes> bytes;
+  std::shared_ptr<Baseline> baseline = std::make_shared<Baseline>();
   std::optional<Observation> token;
+  std::optional<Observation> zip_token;
   Store store;
   std::optional<Document> doc;
   DocumentId id;
-  Bytes image, staged;
-  bool backup = false;
+  std::string binding;
+};
+struct BoundState : Binding {
+  // baseline() returns a reference to this optional for the File's lifetime.
+  std::optional<Bytes> cached;
+  bool requested = false;
 };
 namespace {
+// Only writes and explicit captures materialize a predecessor and ZIP image.
+struct Transaction : Binding {
+  BoundState &bound;
+  explicit Transaction(BoundState &s) : Binding(s), bound(s) {}
+  std::optional<Bytes> bytes;
+  Bytes image, staged;
+};
 // Native stores complete inline on the caller's worker. No database lock spans
 // publication.
 std::recursive_mutex gate;
@@ -42,20 +63,22 @@ std::string utf(const fs::path &p) {
   auto u = p.u8string();
   return {u.begin(), u.end()};
 }
-std::optional<Observation> observe(const fs::path &path) {
-  auto r = observe_file(path);
+std::optional<Observation>
+observe(const fs::path &path, bool metadataOnly = false, bool archive = false) {
+  auto r =
+      metadataOnly ? detail::metadata(path) : detail::observe(path, archive);
   if (!r && r.error() == Error::missing_file)
     return {};
   return checked(std::move(r));
 }
-std::optional<Bytes> contents(const fs::path &p) {
-  auto o = observe(p);
+std::optional<Bytes> contents(const fs::path &p, bool archive = true) {
+  auto o = observe(p, false, archive);
   if (!o)
     return {};
   return std::move(o->bytes);
 }
 void replace(const fs::path &path, const Bytes &bytes,
-             const std::optional<Bytes> &expected) {
+             const std::optional<Bytes> &expected, bool archive = true) {
   auto tmp = path;
   tmp += ".history-" + std::to_string(std::random_device{}()) + ".tmp";
 #ifdef _WIN32
@@ -74,9 +97,10 @@ void replace(const fs::path &path, const Bytes &bytes,
     }
   } remove{tmp};
   auto count = std::fwrite(bytes.data(), 1, bytes.size(), out);
-  if (std::fclose(out) || count != bytes.size() || contents(tmp) != bytes)
+  if (std::fclose(out) || count != bytes.size() ||
+      contents(tmp, archive) != bytes)
     throw Error::storage;
-  if (contents(path) != expected)
+  if (contents(path, archive) != expected)
     throw Error::conflict;
   if (!expected) {
     std::error_code ec;
@@ -126,15 +150,50 @@ void protect(const fs::path &path, const fs::path &store) {
       (fs::exists(store) && !fs::is_regular_file(store)))
     throw Error::incompatible;
 }
-void refresh(BoundState &s) {
+struct Working final : detail::Source {
+  fs::path path;
+  Observation token;
+  std::shared_ptr<Baseline> baseline;
+  detail::NativeFile file;
+  Id at = 0;
+  explicit Working(const Binding &s)
+      : path(s.path), token(*s.token), baseline(s.baseline), file(path) {
+    if (file.size() != token.size || observe(path, true) != token)
+      throw Error::conflict;
+    file.check();
+  }
+  size_t read(char *out, size_t n) override {
+    n = size_t(std::min<Id>(n, token.size - at));
+    if (n) {
+      file.read(at, out, n);
+      metrics::add(&metrics::Counts::source_bytes, n);
+      at += n;
+    }
+    file.check();
+    return n;
+  }
+  void verified(Fingerprint f) override {
+    if (observe(path, true) != token)
+      throw Error::conflict;
+    baseline->verify(f);
+  }
+};
+InputStream current(const Binding &s) {
+  if (observe(s.path, true) != s.token)
+    throw Error::conflict;
+  if (!s.token)
+    throw Error::missing_file;
+  return detail::stream(std::make_unique<Working>(s), s.token->size);
+}
+void refresh(Transaction &s) {
   s.token = observe(s.path);
   s.bytes.reset();
   if (s.token) {
     s.bytes = std::move(s.token->bytes);
-    s.token->bytes.clear();
+    s.token->bytes = {};
   }
 }
-bool unchanged(const BoundState &s) {
+bool unchanged(const Transaction &s) {
   auto o = observe(s.path);
   if (!o)
     return !s.token;
@@ -144,7 +203,7 @@ bool unchanged(const BoundState &s) {
   return o == s.token;
 }
 #ifdef HISTORY_HAS_ZIP
-std::optional<Bytes> prior(const BoundState &s) {
+std::optional<Bytes> prior(const Transaction &s) {
   if (s.image.empty())
     return {};
   return s.image;
@@ -153,9 +212,12 @@ fs::path suffix(fs::path p, const char *tail) {
   p += tail;
   return p;
 }
-void stage(BoundState &s, const Bytes &b, Origin origin) {
-  if (s.backup)
-    throw Error::review;
+void check_generation(const Binding &s) {
+  if (observe(s.archive, true) != s.zip_token)
+    throw Error::conflict;
+}
+void stage(Transaction &s, const Bytes &b, Origin origin) {
+  check_generation(s);
   if (contents(s.archive) != prior(s))
     throw Error::conflict;
   auto temp = suffix(s.archive, ".next");
@@ -176,7 +238,7 @@ void stage(BoundState &s, const Bytes &b, Origin origin) {
       throw Error::storage;
   }
 }
-void install(BoundState &s) {
+void install(Transaction &s) {
   auto temp = suffix(s.archive, ".next");
   auto next = contents(temp);
   if (!next || *next != s.staged)
@@ -184,10 +246,12 @@ void install(BoundState &s) {
   checked(inspect(*next, true));
   if (contents(s.archive) != prior(s))
     throw Error::conflict;
+  check_generation(s);
   fs::rename(temp, s.archive);
   if (contents(s.archive) != next)
     throw Error::uncertain;
   s.image = std::move(*next);
+  s.bound.zip_token = s.zip_token = checked(detail::metadata(s.archive));
   s.staged = {};
 }
 void locate(BoundState &s) {
@@ -203,25 +267,32 @@ void locate(BoundState &s) {
       utf(s.path.filename()).find(".zip") != std::string::npos)
     throw Error::incompatible;
 }
-void load_zip(BoundState &s) {
-  locate(s);
-  Writer writer(s.archive);
-  auto live = contents(s.archive);
+std::optional<fs::path> selected(const BoundState &s) {
+  check_generation(s);
+  if (s.zip_token)
+    return s.archive;
+  auto backup = suffix(s.archive, ".bak");
+  if (fs::exists(backup))
+    return backup;
+  return {};
+}
+void check_zip(const Binding &s) {
   auto legacy = s.archive.parent_path() / s.path.filename();
   legacy.replace_extension(".zip");
-  if (!live && legacy != s.archive && fs::exists(legacy))
+  if (!fs::exists(s.archive) && legacy != s.archive && fs::exists(legacy))
     throw Error::review;
-  if (live && inspect(*live, true))
+}
+void capture_zip(Transaction &s) {
+  check_zip(s);
+  check_generation(s);
+  if (fs::exists(suffix(s.archive, ".next")))
+    throw Error::review;
+  if (auto live = contents(s.archive)) {
+    checked(inspect(*live, true));
     s.image = std::move(*live);
-  else if (auto bak = contents(suffix(s.archive, ".bak"))) {
-    checked(inspect(*bak, true));
-    s.image = std::move(*bak);
-    s.backup = true;
-  } else if (live)
-    throw Error::corrupt;
-  if (contents(suffix(s.archive, ".next")))
-    s.backup = true;
-  if (s.bytes && !s.backup) {
+  } else if (fs::exists(suffix(s.archive, ".bak")))
+    throw Error::review;
+  if (s.bytes) {
     auto rows = s.image.empty() ? Revisions{} : checked(inspect(s.image)).rows;
     if (rows.empty() || checked(extract(s.image, rows.back().id)) != *s.bytes) {
       stage(s, *s.bytes, rows.empty() ? Origin::initial : Origin::external);
@@ -252,13 +323,41 @@ void load_database(BoundState &s) {
     throw Error::incompatible;
 #endif
   if (s.token) {
-    auto match = wait(
-        open_file(s.store, s.path,
-                  {s.options.codec,
-                   s.options.track_renames ? Follow::automatic : Follow::off,
-                   s.options.track_replacements}));
-    if (!match.document)
-      throw Error::review;
+    s.binding = s.token->path;
+    // Never pass an unmaterialized file to the content matching heuristic.
+    // Only a plausible rename needs the existing full proof procedure.
+    bool proof = false;
+    if (s.options.track_renames) {
+      auto catalog = wait(detail::load(s.store));
+      for (const auto &[key, d] : catalog.docs) {
+        if (d.path.empty())
+          continue;
+        if (d.path == s.binding) {
+          proof = false;
+          break;
+        }
+        if ((!s.token->identity.empty() && d.identity == s.token->identity) ||
+            std::ranges::find(d.previous, s.binding) != d.previous.end())
+          proof = true;
+        if (!d.revisions.empty() &&
+            d.revisions.back().content.size == s.token->size) {
+          auto old = detail::metadata(fs::u8path(d.path));
+          if (!old || old->identity != d.identity)
+            proof = true;
+        }
+      }
+      if (s.token->multiple_links &&
+          !std::ranges::any_of(catalog.docs, [&](const auto &pair) {
+            return pair.second.path == s.binding;
+          }))
+        throw Error::review;
+    }
+    Options opts{s.options.codec, proof ? Follow::automatic : Follow::off,
+                 s.options.track_replacements};
+    if (proof)
+      metrics::add(&metrics::Counts::rename_probes);
+    auto match = proof ? wait(open_file(s.store, s.path, opts))
+                       : wait(resolve(s.store, *s.token, {}, opts));
     s.doc = std::move(match.document);
   } else {
     auto missing = s.path;
@@ -267,7 +366,7 @@ void load_database(BoundState &s) {
     // creation, including when TEMP uses a short name or different case.
     missing = fs::weakly_canonical(s.path.parent_path()) / s.path.filename();
 #endif
-    auto key = utf(missing);
+    auto key = s.binding = utf(missing);
     for (auto &h : wait(histories(s.store)))
       if (h.path == key)
         s.doc.emplace(s.store, h.id, s.options.codec);
@@ -281,11 +380,23 @@ void load_database(BoundState &s) {
   if (!s.doc)
     throw Error::review;
   s.id = s.doc->id();
+#else
+  throw Error::incompatible;
+#endif
+}
+void require_binding(const Binding &s) {
+  if (s.doc) {
+    auto catalog = wait(detail::load(s.store));
+    auto row = catalog.docs.find(s.id);
+    if (row == catalog.docs.end() || row->second.path != s.binding)
+      throw Error::conflict;
+  }
+}
+void capture_database(Transaction &s) {
+  require_binding(s);
   if (!s.bytes)
     return;
   auto rows = wait(s.doc->list());
-  if (!unchanged(s))
-    throw Error::conflict;
   auto head = rows.empty() ? 0 : rows.back().id;
   bool same = head && rows.back().content == fingerprint(*s.bytes) &&
               wait(s.doc->restore(head)) == *s.bytes;
@@ -301,8 +412,24 @@ void load_database(BoundState &s) {
                   pending ? std::optional{Origin::external} : std::nullopt));
   if (rows.size() >= s.options.retention.count)
     wait(s.doc->retain_last(s.options.retention.count));
-#else
-  throw Error::incompatible;
+}
+void preserve(Transaction &s, const Observation *host = nullptr) {
+  if (host) {
+    auto token = *host;
+    s.bytes = std::move(token.bytes);
+    token.bytes = {};
+    if (token != s.token || s.bytes->size() != token.size || !unchanged(s))
+      throw Error::conflict;
+    s.baseline->verify(fingerprint(*s.bytes));
+  } else if (s.token)
+    s.bytes = detail::drain(current(s));
+  else if (observe(s.path, true))
+    throw Error::conflict;
+  if (s.doc)
+    capture_database(s);
+#ifdef HISTORY_HAS_ZIP
+  else
+    capture_zip(s);
 #endif
 }
 File bind(std::string path, detail::Settings opts) {
@@ -311,12 +438,14 @@ File bind(std::string path, detail::Settings opts) {
   auto s = std::make_shared<BoundState>();
   s->options = opts;
   s->path = fs::absolute(fs::u8path(path)).lexically_normal();
-  refresh(*s);
+  s->token = observe(s->path, true);
   if (opts.directory) {
 #ifdef HISTORY_HAS_ZIP
     if (opts.codec || opts.track_renames || opts.retention.count > 4096)
       throw Error::incompatible;
-    load_zip(*s);
+    locate(*s);
+    check_zip(*s);
+    s->zip_token = observe(s->archive, true);
 #else
     throw Error::incompatible;
 #endif
@@ -332,30 +461,20 @@ bool matches(const fs::path &path, std::string_view bytes) {
     if (!stream.read(chunk.data(), size) ||
         bytes.substr(0, size) != std::string_view(chunk.data(), size))
       return false;
+    metrics::add(&metrics::Counts::source_bytes, size);
     bytes.remove_prefix(size);
   }
   return stream.peek() == std::char_traits<char>::eof() && !stream.bad();
 }
-Outcome publish(BoundState &s, Bytes b, Write w,
+Outcome publish(BoundState &bound, Bytes b, Write w,
                 const fs::path *staged = nullptr) {
   if (w.cancel && w.cancel())
     throw Error::cancelled;
-  if (!unchanged(s)) {
-    try {
-      bind(utf(s.path), s.options);
-    } catch (...) {
-    }
-    throw Error::conflict;
-  }
-  if (s.backup)
-    throw Error::review;
-  if (s.options.strict)
-    throw Error::incompatible;
+  Transaction s(bound);
+  Writer writer(s.archive);
+  preserve(s);
   if (s.options.deduplicate && s.bytes == b)
     return {};
-  Writer writer(s.archive);
-  if (!unchanged(s))
-    throw Error::conflict;
   Id pending = 0;
   if (s.doc)
     pending = wait(s.doc->commit(b, {Origin::pending}, w.cancel)).id;
@@ -369,9 +488,12 @@ Outcome publish(BoundState &s, Bytes b, Write w,
       throw Error::cancelled;
     if (!unchanged(s))
       throw Error::conflict;
+    require_binding(s);
     if (staged && !matches(*staged, b))
       throw Error::conflict;
 #ifdef HISTORY_HAS_ZIP
+    if (!s.doc)
+      check_generation(s);
     if (!s.doc && (contents(s.archive) != prior(s) ||
                    contents(suffix(s.archive, ".next")) != s.staged))
       throw Error::conflict;
@@ -380,12 +502,12 @@ Outcome publish(BoundState &s, Bytes b, Write w,
     if (w.publish)
       checked(w.publish());
     else
-      replace(s.path, b, s.bytes);
+      replace(s.path, b, s.bytes, false);
   } catch (...) {
     auto err = std::current_exception();
     std::optional<Bytes> disk;
     try {
-      disk = contents(s.path);
+      disk = contents(s.path, false);
     } catch (...) {
       throw Error::uncertain;
     }
@@ -406,6 +528,11 @@ Outcome publish(BoundState &s, Bytes b, Write w,
   if (s.bytes != b)
     throw Error::uncertain;
   try {
+    bound.token = s.token;
+    bound.baseline = std::make_shared<Baseline>();
+    bound.baseline->verify(fingerprint(b));
+    if (bound.requested)
+      bound.cached = b;
     if (s.doc) {
       auto observed = *s.token;
       observed.bytes = std::move(b);
@@ -426,7 +553,11 @@ Outcome publish(BoundState &s, Bytes b, Write w,
 template <class F> auto guarded(F fn) -> Task<decltype(fn())> {
   std::lock_guard lock(gate);
   try {
-    co_return fn();
+    if constexpr (std::is_void_v<decltype(fn())>) {
+      fn();
+      co_return Result<void>{};
+    } else
+      co_return fn();
   } catch (Error e) {
     co_return std::unexpected(e);
   } catch (...) {
@@ -529,14 +660,41 @@ Task<Outcome> Context::recover(std::string path, Candidate source,
 Task<Outcome> Context::update(std::string path, Transform transform) const {
   return guarded([&] {
     auto d = bind(path, options);
-    auto b = transform(d.baseline());
+    auto bytes = async::awaitable_get(d.read());
+    if (!bytes && bytes.error() != Error::missing_file)
+      throw bytes.error();
+    std::optional<Bytes> old;
+    if (bytes)
+      old = std::move(*bytes);
+    auto b = transform(old);
     if (!b)
       throw Error::declined;
     return wait(d.save(std::move(*b)));
   });
 }
 const DocumentId &File::id() const { return state->id; }
-const std::optional<Bytes> &File::baseline() const { return state->bytes; }
+const std::optional<Bytes> &File::baseline() const {
+  std::lock_guard lock(gate);
+  auto &cache = state->cached;
+  if (!cache && state->token)
+    cache = detail::drain(current(*state));
+  state->requested = true;
+  return cache;
+}
+Task<void> File::capture() const {
+  return guarded([&]() {
+    Transaction s(*state);
+    Writer writer(s.archive);
+    preserve(s);
+  });
+}
+Task<void> File::capture(const Observation &observation) const {
+  return guarded([&]() {
+    Transaction s(*state);
+    Writer writer(s.archive);
+    preserve(s, &observation);
+  });
+}
 Task<Outcome> File::save(Bytes b, Write w) const {
   return guarded([&] { return publish(*state, std::move(b), std::move(w)); });
 }
@@ -545,7 +703,7 @@ Task<Outcome> File::save(StagedFile file, Write w) const {
     auto path = fs::u8path(file.path);
     if (!w.publish || path == state->path)
       throw Error::incompatible;
-    auto bytes = contents(path);
+    auto bytes = contents(path, false);
     if (!bytes)
       throw Error::missing_file;
     return publish(*state, std::move(*bytes), std::move(w), &path);
@@ -556,22 +714,37 @@ Task<Revisions> File::list() const {
     if (state->doc)
       return wait(state->doc->list());
 #ifdef HISTORY_HAS_ZIP
-    if (!state->image.empty())
-      return checked(inspect(state->image)).rows;
+    if (auto p = selected(*state)) {
+      auto rows = directory(*p).rows;
+      check_generation(*state);
+      return rows;
+    }
 #endif
     return Revisions{};
   });
 }
-Task<Bytes> File::read(Id id) const {
-  return guarded([&] {
+Task<InputStream> File::stream() const {
+  return guarded([&] { return current(*state); });
+}
+Task<Bytes> File::read() const {
+  return guarded([&] { return detail::drain(current(*state)); });
+}
+Task<InputStream> File::stream(Id id) const {
+  return guarded([&]() -> InputStream {
     if (state->doc)
-      return wait(state->doc->restore(id));
+      return wait(state->doc->stream(id));
 #ifdef HISTORY_HAS_ZIP
-    return checked(extract(state->image, id));
-#else
-    throw Error::missing_object;
+    if (auto p = selected(*state)) {
+      auto input = member(*p, id);
+      check_generation(*state);
+      return input;
+    }
 #endif
+    throw Error::missing_object;
   });
+}
+Task<Bytes> File::read(Id id) const {
+  return guarded([&] { return detail::drain(wait(stream(id))); });
 }
 Task<Outcome> File::restore(Id id, bool confirmed, Write w) const {
   return guarded([&] {

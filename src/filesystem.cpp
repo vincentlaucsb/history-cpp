@@ -1,15 +1,11 @@
+#include "native.hpp"
 #include <fstream>
 #include <history/filesystem.hpp>
-#ifdef _WIN32
-#define NOMINMAX
-#include <windows.h>
-#else
-#include <sys/stat.h>
-#endif
 namespace history {
 namespace fs = std::filesystem;
-namespace {
+namespace detail {
 Result<Observation> metadata(const fs::path &p) {
+  metrics::add(&metrics::Counts::metadata_reads);
   Observation o;
   std::error_code ec;
   auto path = fs::absolute(p, ec);
@@ -54,6 +50,7 @@ Result<Observation> metadata(const fs::path &p) {
                  std::to_string(m.ftCreationTime.dwHighDateTime) + "/" +
                  std::to_string(m.ftCreationTime.dwLowDateTime);
   o.multiple_links = m.nNumberOfLinks != 1;
+  o.size = Id(m.nFileSizeHigh) << 32 | m.nFileSizeLow;
 #else
   struct stat st{};
   if (stat(path.c_str(), &st))
@@ -64,6 +61,7 @@ Result<Observation> metadata(const fs::path &p) {
   if (st.st_ino)
     o.identity = std::to_string(st.st_dev) + "/" + std::to_string(st.st_ino);
   o.multiple_links = st.st_nlink != 1;
+  o.size = Id(st.st_size);
 #ifdef __APPLE__
   auto changed = st.st_ctimespec;
 #else
@@ -76,28 +74,33 @@ Result<Observation> metadata(const fs::path &p) {
     return std::unexpected(Error::unavailable);
   return o;
 }
-Task<Observation> native(std::string path) {
-  co_return observe_file(fs::u8path(path));
-}
-} // namespace
-Result<Observation> observe_file(const fs::path &path) {
+Result<Observation> observe(const fs::path &path, bool archive) {
   auto before = metadata(path);
   if (!before)
     return before;
-  std::error_code ec;
-  auto n = fs::file_size(path, ec);
-  if (ec)
-    return std::unexpected(Error::unavailable);
+  auto n = before->size;
   if (n > 512ull << 20)
     return std::unexpected(Error::limit);
   std::ifstream f(path, std::ios::binary);
   if (!f)
     return std::unexpected(Error::unavailable);
   Bytes raw(size_t(n), 0);
+  metrics::add(archive ? &metrics::Counts::archive_bytes
+                       : &metrics::Counts::source_bytes,
+               n);
   if (!f.read(raw.data(), n) || f.peek() != EOF || metadata(path) != before)
     return std::unexpected(Error::conflict);
   before->bytes = std::move(raw);
   return before;
+}
+} // namespace detail
+namespace {
+Task<Observation> native(std::string path) {
+  co_return observe_file(fs::u8path(path));
+}
+} // namespace
+Result<Observation> observe_file(const fs::path &path) {
+  return detail::observe(path, false);
 }
 Task<Resolution> open_file(Store s, fs::path path, Options opts) {
   auto o = observe_file(path);

@@ -8,6 +8,7 @@ struct Observation {
   bool multiple_links = false;
   Bytes bytes;
   std::int64_t change_stamp{}; // stability within one observation only
+  Id size{}; // file length for native observations, even without a payload
   bool operator==(const Observation &) const = default;
 };
 enum class Follow { automatic, suggest, off, separate };

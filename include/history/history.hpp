@@ -170,6 +170,7 @@ struct StagedFile {
   std::string path;
 };
 struct BoundState;
+struct Observation;
 class File {
   std::shared_ptr<BoundState> state;
 
@@ -179,6 +180,7 @@ public:
   Task<Outcome> save(StagedFile, Write) const;
   Task<Revisions> list() const;
   Task<void> capture() const;
+  Task<void> capture(const Observation &) const;
   Task<Bytes> read() const;
   Task<Bytes> read(Id) const;
   Task<InputStream> stream() const;
