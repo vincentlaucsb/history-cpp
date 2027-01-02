@@ -1,4 +1,8 @@
 #include "archive.hpp"
+#include <history/metrics.hpp>
+#ifndef __EMSCRIPTEN__
+#include "native.hpp"
+#endif
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -45,6 +49,11 @@ struct Reader {
     Bytes raw(size, 0);
     require(
         mz_zip_reader_extract_to_mem(&zip, unsigned(i), raw.data(), size, 0));
+    if (i + 1 != mz_zip_reader_get_num_files(&zip)) {
+      metrics::add(&metrics::Counts::entries);
+      metrics::add(&metrics::Counts::decoded_bytes, size);
+      metrics::add(&metrics::Counts::verifications);
+    }
     return raw;
   }
   mz_zip_archive_file_stat stat(size_t i, const std::string &expected) {
@@ -110,9 +119,7 @@ struct Fields {
   }
 };
 constexpr auto columns = "id\tunix_ms\torigin\tbytes\tcrc32\txxh3_128";
-Index parse(Reader &reader, const Bytes &data, bool verify) {
-  require(!data.empty() && data.size() <= limit &&
-          mz_zip_reader_init_mem(&reader.zip, data.data(), data.size(), 0));
+Index parse(Reader &reader, bool verify) {
   auto n = mz_zip_reader_get_num_files(&reader.zip);
   require(
       n >= 2 && n <= max_rows + 1 &&
@@ -163,6 +170,63 @@ Index parse(Reader &reader, const Bytes &data, bool verify) {
           last < 9007199254740991ull);
   return index;
 }
+Index parse(Reader &reader, const Bytes &data, bool verify) {
+  require(!data.empty() && data.size() <= limit &&
+          mz_zip_reader_init_mem(&reader.zip, data.data(), data.size(), 0));
+  return parse(reader, verify);
+}
+#ifndef __EMSCRIPTEN__
+struct Archive final : detail::Source {
+  detail::NativeFile file;
+  Reader reader;
+  std::optional<Error> failure;
+  using Iter = mz_zip_reader_extract_iter_state;
+  std::unique_ptr<Iter, decltype(&mz_zip_reader_extract_iter_free)> iter{
+      nullptr, mz_zip_reader_extract_iter_free};
+  explicit Archive(const std::filesystem::path &p) : file(p) {}
+  static size_t fetch(void *opaque, mz_uint64 pos, void *out,
+                      size_t n) noexcept {
+    auto &self = *static_cast<Archive *>(opaque);
+    try {
+      self.file.read(pos, out, n);
+      metrics::add(&metrics::Counts::archive_bytes, n);
+      return n;
+    } catch (Error e) {
+      self.failure = e;
+    } catch (...) {
+      self.failure = Error::storage;
+    }
+    return 0;
+  }
+  Index index() try {
+    require(file.size() && file.size() <= limit);
+    auto &zip = reader.zip;
+    zip.m_pIO_opaque = this;
+    zip.m_pRead = fetch;
+    require(mz_zip_reader_init(&zip, file.size(), 0));
+    auto rows = parse(reader, false);
+    file.check();
+    return rows;
+  } catch (Error e) {
+    throw failure.value_or(e);
+  }
+  size_t read(char *out, size_t n) override {
+    if (!iter)
+      return 0;
+    auto got = mz_zip_reader_extract_iter_read(iter.get(), out, n);
+    if (failure)
+      throw *failure;
+    file.check();
+    metrics::add(&metrics::Counts::decoded_bytes, got);
+    if (iter->status == TINFL_STATUS_DONE && !iter->out_blk_remain) {
+      require(!iter->comp_remaining && !iter->read_buf_avail);
+      require(mz_zip_reader_extract_iter_free(iter.release()));
+    } else
+      require(got && iter->status >= 0);
+    return got;
+  }
+};
+#endif
 template <class Fn> auto attempt(Fn f) -> Result<decltype(f())> {
   try {
     return f();
@@ -173,6 +237,23 @@ template <class Fn> auto attempt(Fn f) -> Result<decltype(f())> {
   }
 }
 } // namespace
+#ifndef __EMSCRIPTEN__
+Index directory(const std::filesystem::path &p) { return Archive(p).index(); }
+InputStream member(const std::filesystem::path &p, Id id) {
+  auto source = std::make_unique<Archive>(p);
+  auto rows = source->index().rows;
+  auto r = std::ranges::find(rows, id, &Revision::id);
+  if (r == rows.end())
+    throw Error::missing_object;
+  source->iter.reset(mz_zip_reader_extract_iter_new(
+      &source->reader.zip, unsigned(r - rows.begin()), 0));
+  if (!source->iter)
+    throw source->failure.value_or(Error::corrupt);
+  source->file.check();
+  metrics::add(&metrics::Counts::entries);
+  return detail::stream(std::move(source), r->content.size, r->content);
+}
+#endif
 Result<Index> inspect(const Bytes &data, bool verify) {
   return attempt([&] {
     Reader reader;
