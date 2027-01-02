@@ -107,6 +107,8 @@ public:
   InputStream &operator=(InputStream &&);
   InputStream(const InputStream &) = delete;
   InputStream &operator=(const InputStream &) = delete;
+  // Copy up to one buffered block for format detection without advancing.
+  Bytes peek_bytes();
   std::optional<Error> error() const;
   bool validated() const;
 };

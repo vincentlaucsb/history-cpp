@@ -178,7 +178,16 @@ struct Working final : detail::Source {
     baseline->verify(f);
   }
 };
+void require_binding(const Binding &s) {
+  if (s.doc) {
+    auto catalog = wait(detail::load(s.store));
+    auto row = catalog.docs.find(s.id);
+    if (row == catalog.docs.end() || row->second.path != s.binding)
+      throw Error::conflict;
+  }
+}
 InputStream current(const Binding &s) {
+  require_binding(s);
   if (observe(s.path, true) != s.token)
     throw Error::conflict;
   if (!s.token)
@@ -383,14 +392,6 @@ void load_database(BoundState &s) {
 #else
   throw Error::incompatible;
 #endif
-}
-void require_binding(const Binding &s) {
-  if (s.doc) {
-    auto catalog = wait(detail::load(s.store));
-    auto row = catalog.docs.find(s.id);
-    if (row == catalog.docs.end() || row->second.path != s.binding)
-      throw Error::conflict;
-  }
 }
 void capture_database(Transaction &s) {
   require_binding(s);

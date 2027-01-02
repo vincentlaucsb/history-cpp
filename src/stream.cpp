@@ -123,6 +123,11 @@ public:
     auto start = bytes.data() + back;
     setg(start, start, start);
   }
+  Bytes peek_bytes() {
+    if (traits_type::eq_int_type(underflow(), traits_type::eof()))
+      return {};
+    return Bytes(gptr(), egptr());
+  }
   bool validated() const { return complete && gptr() == egptr(); }
   static InputStream make(ReaderPtr src, Id n, std::optional<Fingerprint> f) {
     return InputStream(std::make_unique<Buffer>(std::move(src), n, f));
@@ -226,6 +231,9 @@ InputStream &InputStream::operator=(InputStream &&other) {
       buffer->owner = this;
   }
   return *this;
+}
+Bytes InputStream::peek_bytes() {
+  return buffer && good() ? buffer->peek_bytes() : Bytes{};
 }
 std::optional<Error> InputStream::error() const {
   return buffer ? buffer->failure : std::optional{Error::unavailable};

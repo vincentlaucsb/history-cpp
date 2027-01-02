@@ -53,7 +53,7 @@ Task<void> current(const File* file) {
   auto input = co_await file->stream();
   if (!input) co_return std::unexpected(input.error());
   auto value = nlohmann::json::parse(*input);
-  require(input->validated() && !input->error() && value.at("quantity") == 42);
+  require(input->validated() && input->peek_bytes().empty() && !input->error() && value.at("quantity") == 42);
   co_return Result<void>{};
 }
 
@@ -83,6 +83,8 @@ int main() {
     require(!m.source_bytes && !m.entries && !m.decoded_bytes && !m.blob_bytes);
     {
       auto input = awaitable_get(page.stream(revisions.back().id)).value();
+      auto prefix = input.peek_bytes();
+      require(prefix == data.substr(0,65536) && input.peek_bytes() == prefix);
       csv::CSVReader reader(input,csv::CSVFormat::guess_csv().threading(false).chunk_size(512*1024));
       csv::CSVRow row;
       for(int i=0;i<200;++i) require(reader.read_row(row) && row[0].get<int>()==185);

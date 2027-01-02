@@ -2,6 +2,10 @@
 
 The [file coordinator and portable archives](portable.md) layer separate working-file publication over this low-level contract. ZIP generations are scoped to one document.
 
+## Sequential reads
+
+`Document::stream(id)` uses the same revision reader as native files. The SQLite and Zstd implementations opt into internal bounded readers. Existing custom storage and codec implementations need no new methods. Memory and third-party stores can use the eager async restore fallback, counted in `fallback_bytes` with `HISTORY_METRICS=ON`. Setup awaits the entire fallback before handing off an owned stream. No asynchronous backend call is needed from a synchronous refill. Browser hosts continue to use the asynchronous package APIs. See [native reads](portable.md#native-reads) for lifetime and validation.
+
 ## Writing an adapter
 
 Implement the two virtual methods in [history.hpp](../include/history/history.hpp). See the [delayed forwarding adapter](../tests/core.cpp), [conformance checks](../tests/contract.hpp) and [IndexedDB transaction](../wasm/host.mjs).

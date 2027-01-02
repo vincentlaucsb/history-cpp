@@ -273,6 +273,8 @@ static void database(const fs::path &root) {
   get(boundFile.capture());
   auto separated = get(open_file(store, path, {zstd(), Follow::separate}));
   assert(separated.document->id() != boundFile.id());
+  assert(awaitable_get(boundFile.read()).error() == Error::conflict);
+  assert(awaitable_get(boundFile.stream()).error() == Error::conflict);
   assert(awaitable_get(boundFile.save("stale")).error() == Error::conflict);
   assert(observe_file(path)->bytes == "stable" &&
          get(boundFile.list()).size() == 1);

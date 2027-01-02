@@ -1,5 +1,9 @@
 # Context API migration
 
+## Native open and recovery points
+
+Opening a file no longer snapshots its bytes. Call `co_await file.capture()` after binding when you need the on-disk version to survive a later external edit. Check its result. A normal save preserves the predecessor on disk. A read does not add a revision. Existing SQLite, ZIP and npm data require no format conversion.
+
 ## Calls
 
 Replace `history::open(path)` or `history::save(path, bytes)` with a synchronous `auto ctx = history::Context::SqliteStorage();` followed by `co_await ctx.open(path)` or `co_await ctx.save(path, bytes)`. Use `history::Context::ZipStorage()` for ZIP. No default native context is available. Low-level stores, document commits and pruning remain separate.
