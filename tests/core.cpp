@@ -4,6 +4,21 @@
 #include <history/history.hpp>
 using namespace history;
 using async::awaitable_get;
+#ifndef __EMSCRIPTEN__
+static_assert(std::is_base_of_v<std::istream, InputStream>);
+static_assert(std::is_move_constructible_v<InputStream> &&
+              std::is_move_assignable_v<InputStream>);
+static_assert(!std::is_copy_constructible_v<InputStream> &&
+              !std::is_copy_assignable_v<InputStream>);
+static_assert(
+    std::is_same_v<decltype(std::declval<const File &>().read()), Task<Bytes>>);
+static_assert(std::is_same_v<decltype(std::declval<const File &>().read(1)),
+                             Task<Bytes>>);
+static_assert(std::is_same_v<decltype(std::declval<const File &>().stream()),
+                             Task<InputStream>>);
+static_assert(std::is_same_v<decltype(std::declval<const File &>().stream(1)),
+                             Task<InputStream>>);
+#endif
 struct Delayed : Storage {
   Store inner = memory_store();
   async::task_completion_source<void> gate;
@@ -53,6 +68,21 @@ int main() {
   auto a = awaitable_get(pending).value();
   auto b = awaitable_get(doc.commit("")).value();
   assert(awaitable_get(doc.restore(a.id)) == bytes);
+#ifndef __EMSCRIPTEN__
+  auto deferred = std::make_shared<Delayed>();
+  deferred->inner = s->inner;
+  deferred->delay = deferred->payload = true;
+  auto task = Document(deferred, "a").stream(a.id);
+  deferred->gate.set_value();
+  auto input = awaitable_get(std::move(task)).value();
+  assert(input.get() == 'a' && input.peek() == 0 && !input.validated());
+  auto empty = awaitable_get(doc.stream(b.id)).value();
+  assert(empty.get() == EOF && empty.validated() && !empty.error());
+  empty = std::move(input);
+  InputStream moved(std::move(empty));
+  assert(Bytes(std::istreambuf_iterator<char>(moved), {}) == bytes.substr(1));
+  assert(moved.validated() && !moved.error());
+#endif
   assert(awaitable_get(doc.retain_last(1)));
   assert(awaitable_get(doc.restore(a.id)).error() == Error::missing_object);
   assert(awaitable_get(doc.restore(b.id)) == "");

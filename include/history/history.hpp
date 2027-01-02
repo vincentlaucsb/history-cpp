@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <istream>
 #include <map>
 #include <memory>
 #include <optional>
@@ -92,6 +93,23 @@ struct History {
   Revisions revisions;
 };
 Task<std::vector<History>> histories(Store);
+namespace detail {
+class Buffer;
+}
+class InputStream final : public std::istream {
+  std::unique_ptr<detail::Buffer> buffer;
+  explicit InputStream(std::unique_ptr<detail::Buffer>);
+  friend class detail::Buffer;
+
+public:
+  ~InputStream() override;
+  InputStream(InputStream &&);
+  InputStream &operator=(InputStream &&);
+  InputStream(const InputStream &) = delete;
+  InputStream &operator=(const InputStream &) = delete;
+  std::optional<Error> error() const;
+  bool validated() const;
+};
 class Document {
   Store store;
   DocumentId key;
@@ -104,6 +122,7 @@ public:
   Task<Revision> commit(Bytes, Info = {}, Cancel = {}) const;
   Task<Revisions> list() const;
   Task<Bytes> restore(Id) const;
+  Task<InputStream> stream(Id) const;
   Task<void> prune(Retention, Cancel = {}) const;
   Task<void> retain_last(size_t, Cancel = {}) const;
 };
@@ -159,7 +178,11 @@ public:
   Task<Outcome> save(Bytes, Write = {}) const;
   Task<Outcome> save(StagedFile, Write) const;
   Task<Revisions> list() const;
+  Task<void> capture() const;
+  Task<Bytes> read() const;
   Task<Bytes> read(Id) const;
+  Task<InputStream> stream() const;
+  Task<InputStream> stream(Id) const;
   Task<Bytes> restore(Id id) const { return read(id); }
   Task<Outcome> restore(Id, bool confirmed, Write = {}) const;
   const DocumentId &id() const;
