@@ -2,6 +2,7 @@
 #include <async/task_completion_source.h>
 #include <cassert>
 #include <history/history.hpp>
+#include <history/metrics.hpp>
 using namespace history;
 using async::awaitable_get;
 #ifndef __EMSCRIPTEN__
@@ -72,9 +73,15 @@ int main() {
   auto deferred = std::make_shared<Delayed>();
   deferred->inner = s->inner;
   deferred->delay = deferred->payload = true;
+#ifdef HISTORY_METRICS
+  metrics::reset();
+#endif
   auto task = Document(deferred, "a").stream(a.id);
   deferred->gate.set_value();
   auto input = awaitable_get(std::move(task)).value();
+#ifdef HISTORY_METRICS
+  assert(metrics::get().fallback_bytes == bytes.size());
+#endif
   assert(input.get() == 'a' && input.peek() == 0 && !input.validated());
   auto empty = awaitable_get(doc.stream(b.id)).value();
   assert(empty.get() == EOF && empty.validated() && !empty.error());

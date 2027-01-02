@@ -1,5 +1,7 @@
 # Local measurements
 
+See [lazy reads and viewer benchmarks](lazy-reads.md) for opening, listing, first-page latency, memory and full scans.
+
 Windows x64, Core i5-12400 (12 logical CPUs), 32 GiB RAM, MSVC 19.51.36260, Ninja Release /O2 /Ob2 /DNDEBUG. Standalone SQLite 3.53.4, WAL, FULL synchronous. Zstd 1.5.7 default level, checksum on, prefix window sized to raw plus base, LDM explicitly enabled only in the ldm rows.
 
 [Measured CSV](medians.csv) has 100 cases with three fresh-process trials each. Commit and restore are mean milliseconds per operation within a trial. Each column reports the median of its three trial values. Prune drops the oldest revision once. SQLite time is cumulative inline storage-call wall time within a trial, included in operation time. It includes bindings and copies, excludes opening, closing and fixture generation, and is not a physical device timer. Encoded bytes are pre-prune. Database and combined WAL/SHM sizes are post-prune before close. Peak is process working set in bytes, including staged output and verification. The 50 MB 10- and 30-revision trials ran concurrently across modes alongside compilation, so compare latency cautiously.
