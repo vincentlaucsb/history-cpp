@@ -193,7 +193,38 @@ static void bound(const fs::path &root, Context ctx, bool zip) {
   prefix.ignore(2 * chunk);
   assert(prefix.error() == Error::conflict && !prefix.validated());
 }
-#ifndef ZIP_CASE
+#ifdef ZIP_CASE
+static void damaged_archive(const fs::path &root) {
+  auto ctx = Context::ZipStorage();
+  auto path = (root / "damaged.csv").string();
+  auto bytes = fixture();
+  get(ctx.save(path, bytes));
+  auto archive = root / ".history" / "damaged.csv.zip";
+  auto size = fs::file_size(archive);
+  assert(size > 8 * chunk);
+  // Preserve the directory and manifest, and change a byte well into the
+  // incompressible body before opening the File.
+  {
+    std::fstream f(archive, std::ios::binary | std::ios::in | std::ios::out);
+    std::streamoff offset = std::streamoff(size * 3 / 4);
+    f.seekg(offset);
+    auto b = f.get();
+    assert(b != EOF);
+    f.seekp(offset);
+    assert(f.put(char(b ^ 1)));
+  }
+  auto file = get(ctx.open(path));
+  auto id = get(file.list()).front().id;
+  auto preview = get(file.stream(id));
+  assert(preview.get() == 'x' && !preview.error() && !preview.validated());
+  preview.ignore(std::streamsize(bytes.size()));
+  assert(preview.error() == Error::corrupt && preview.bad() &&
+         !preview.validated());
+  assert(awaitable_get(file.read(id)).error() == Error::corrupt);
+  assert(awaitable_get(file.save("replacement")).error() == Error::corrupt);
+  assert(get(file.read()) == bytes && fs::file_size(archive) == size);
+}
+#else
 static void database(const fs::path &root) {
   auto database = (root / "reference.db").string();
   auto store = sqlite_store(database).value();
@@ -255,6 +286,7 @@ int main() {
            std::chrono::steady_clock::now().time_since_epoch().count()));
 #ifdef ZIP_CASE
   bound(root, Context::ZipStorage(), true);
+  damaged_archive(root);
 #else
   bound(root, Context::SqliteStorage({.codec = zstd(false)}), false);
   database(root);
