@@ -1,7 +1,7 @@
 """No history.cpp or third-party dependencies. Input is the test work directory."""
 import json, pathlib, sys, zipfile
 root = pathlib.Path(sys.argv[1])
-with zipfile.ZipFile(root / '.history/Workouts/2027-01.zip') as archive:
+with zipfile.ZipFile(root / 'Workouts/.history/2027-01.csv.zip') as archive:
     assert archive.testzip() is None
     expected = json.loads((root / 'expected.json').read_text())
     names = [f'revisions/{i:06d}.csv' for i in range(2, 5)]

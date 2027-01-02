@@ -5,11 +5,10 @@ import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { HistoryContext, ZipStorage } from 'history-cpp';
+import { Context } from '@revision-history/zip';
 
 const file = 'Workouts/2027-01.csv',
-  storage = new ZipStorage(),
-  zip = storage.path(file);
+  zip = 'Workouts/.history/2027-01.csv.zip';
 const bytes = (s) => new TextEncoder().encode(s);
 const read = async (p) => {
   try {
@@ -30,7 +29,7 @@ const disk = {
   },
   remove: unlink,
 };
-const make = (filesystem = disk) => new HistoryContext({ filesystem, storage, retention: 3 });
+const make = (filesystem = disk) => new Context({ filesystem, retention: 3 });
 if (process.argv[2] === 'interrupt') {
   const ctx = make({
     ...disk,
@@ -49,7 +48,7 @@ if (process.argv[2] === 'interrupt') {
 }
 const native = 'fixture/workouts.csv';
 if (await read(native)) {
-  const ctx = new HistoryContext({ filesystem: disk, storage: new ZipStorage('fixture') });
+  const ctx = new Context({ filesystem: disk });
   assert.deepEqual(await ctx.read(native, 1), bytes('1850'));
   await ctx.save(native, 'native → wasm');
   await ctx.restore(native, 1, true);

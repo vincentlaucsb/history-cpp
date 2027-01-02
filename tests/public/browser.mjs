@@ -24,7 +24,7 @@ try {
   });
   await page.context().setOffline(true);
   const result = await page.evaluate(async () => {
-    const { HistoryContext, ZipStorage, keepLast } = window.pkg;
+    const { Context, keepLast } = window.pkg;
     const files = new Map();
     const filesystem = {
       async read(p) {
@@ -45,15 +45,14 @@ try {
     };
     const options = {
       filesystem,
-      storage: new ZipStorage(),
       retention: keepLast(3),
       trackRenames: false,
     };
-    const history = new HistoryContext(options);
+    const history = new Context(options);
     const path = 'a.csv';
     await Promise.all([history.save(path, '185'), history.update(path, (s) => s + '0')]);
     await history.dispose();
-    const again = new HistoryContext(options);
+    const again = new Context(options);
     const doc = await again.open(path);
     await doc.restore(1, true);
     const result = [
