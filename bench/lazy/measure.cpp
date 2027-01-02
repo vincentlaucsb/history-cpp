@@ -72,7 +72,7 @@ int main(int argc, char **argv) {
   bool zip = kind == "zip";
   auto codec = zstd(kind == "ref");
 #ifdef OLD_PIN
-  if (argc == 3) {
+  if (argc == 3 && std::string_view(argv[2]) != "save") {
     if (fs::exists("large.csv") || fs::exists(".history"))
       return 2;
     seed(zip, codec, std::stoi(argv[2]));
@@ -96,6 +96,31 @@ int main(int argc, char **argv) {
               << ',' << m.verifications << ',' << m.base_bytes << ','
               << m.window_bytes << ',' << peak() << std::endl;
   };
+  if (argc == 3 && std::string_view(argv[2]) == "save") {
+    if (fs::exists("init.csv") || fs::exists("edit.csv") ||
+        fs::exists(".history"))
+      return 2;
+    std::ofstream("init.csv", std::ios::binary) << "weight\n185\n";
+    std::ofstream("edit.csv", std::ios::binary) << "weight\n186\n";
+    begin();
+    auto first = awaitable_get(ctx.open("init.csv")).value();
+    report("fresh");
+#ifndef OLD_PIN
+    if (metrics::get().source_bytes ||
+        !awaitable_get(first.list()).value().empty())
+      return 9;
+#endif
+    begin();
+    (void)awaitable_get(ctx.save("edit.csv", "weight\n187\n")).value();
+    report("save");
+    auto check = awaitable_get(ctx.open("edit.csv")).value();
+    auto edits = awaitable_get(check.list()).value();
+    return edits.size() == 2 &&
+                   awaitable_get(check.read(edits[0].id)).value() ==
+                       "weight\n186\n"
+               ? 0
+               : 10;
+  }
   begin();
   auto file = awaitable_get(ctx.open("large.csv")).value();
   report("open");
