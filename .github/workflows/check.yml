@@ -36,7 +36,7 @@ jobs:
       - name: Configure
         shell: bash
         run: |
-          options=(-DHISTORY_TESTS=ON)
+          options=(-DHISTORY_TESTS=ON -DHISTORY_METRICS=ON)
           if [[ "${{ matrix.mode }}" != core ]]; then
             options+=(-DHISTORY_SQLITE=ON -DHISTORY_ZSTD=ON -DHISTORY_FILESYSTEM=ON -DHISTORY_ZIP=ON)
           fi

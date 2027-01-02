@@ -25,7 +25,7 @@ One context can save files in many directories. ZIP stores independent DEFLATE m
 
 ## Keep a document open
 
-These short examples omit some error checks. A bound save rejects intervening changes. Read an earlier version without writing anything.
+These short examples omit some error checks. A bound save checks the source again before publishing. Read an earlier version without writing anything.
 
 ```cpp
 auto ctx = history::Context::SqliteStorage();
@@ -38,6 +38,35 @@ auto previous = co_await document->restore(id);
 ```
 
 Use a revision ID from the list. Only an explicit `document->restore(id, true)` writes the selected bytes back. Retain at least two versions to undo a restore.
+
+## Read a working file or revision
+
+Native open records identity and metadata. Call `co_await file->capture()` to record a recovery point immediately. Without it, the first destructive save preserves the predecessor still on disk. Metadata alone can miss same-size edits with preserved timestamps. A complete, stable current read strengthens the baseline.
+
+Use `read` for a whole value or `stream` for forward-only access. Here `id` comes from the revision list and `consume` processes one CSV row.
+
+```cpp
+auto ctx = history::Context::SqliteStorage();
+history::Result<history::File> file = co_await ctx.open("trades.csv");
+if (!file) co_return std::unexpected(file.error());
+
+history::Result<history::Bytes> current = co_await file->read();
+history::Result<history::Bytes> previous = co_await file->read(id);
+if (!current || !previous)
+  co_return std::unexpected(!current ? current.error() : previous.error());
+
+history::Result<history::InputStream> input = co_await file->stream(id);
+if (!input) co_return std::unexpected(input.error());
+{
+  csv::CSVReader reader(*input);
+  for (auto& row : reader) {
+    consume(row);
+  }
+}
+if (auto error = input->error()) co_return std::unexpected(*error);
+```
+
+For the current file use `auto input = co_await file->stream();`. With a logical history alone use `co_await doc.stream(id)`. Keep the stream alive until the parser and its workers finish. After setup, reads block on the calling thread. A prefix leaves the tail unchecked. Require `input->validated()` for full validation. See [streaming and capture](docs/portable.md) for costs and error handling.
 
 ## Customize storage
 

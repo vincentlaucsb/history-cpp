@@ -18,6 +18,6 @@ for name in open save; do
   fi
   grep -E "(error:.*$name|error:.*REMOVED)" "$dir/$name.log"
 done
-(cd "$dir" && ./readme && ./readme)
+(cd "$dir" && ./readme && ./readme && ./stream_api)
 node package/build.mjs build-w
 node tests/public/packed.mjs build-w "$dir/native_api"
