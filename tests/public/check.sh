@@ -1,13 +1,23 @@
 #!/usr/bin/env bash
 set -eu
-export HISTORY_HOME="$PWD/build-contract/state"
-cmake -S tests/public -B build-contract -DCMAKE_BUILD_TYPE=Release
-cmake --build build-contract --parallel 3
-(cd build-contract && ./native_api)
+cmake --install build --component sources --prefix "$PWD/build-sdk"
+for mode in core zip sqlite both; do
+  dir="build-contract-$mode"
+  if [[ "$mode" == both ]]; then
+    mkdir -p "$dir"
+    node tests/public/readme.mjs "$dir"
+  fi
+  cmake -S tests/public -B "$dir" -DHISTORY_PREFIX="$PWD/build-sdk/share/history.cpp" -DMODE="$mode" -DCMAKE_BUILD_TYPE=Release
+  cmake --build "$dir" --parallel 3
+  if [[ "$mode" != both ]]; then (cd "$dir" && ./native_api); fi
+done
+for name in open save; do
+  if cmake --build "$dir" --target "no_$name" >"$dir/$name.log" 2>&1; then
+    echo "Unexpected high-level history::$name"
+    exit 1
+  fi
+  grep -E "(error:.*$name|error:.*REMOVED)" "$dir/$name.log"
+done
+(cd "$dir" && ./readme && ./readme)
 node package/build.mjs build-w
-npm install --prefix tests/public --no-save --package-lock=false "$PWD/build-w/package" typescript@5.9.3 @types/node@24
-(cd tests/public && node_modules/.bin/tsc --strict --noEmit --allowImportingTsExtensions --module nodenext --target es2022 consumer.ts)
-(cd build-contract && node ../tests/public/consumer.ts && node ../tests/public/package.mjs >fault.log)
-python3 tests/public/unzip.py "$(sed -n 's/^independent check //p' build-contract/fault.log)"
-node tests/public/browser.mjs build-w/package
-(cd build-contract && ./native_api)
+node tests/public/packed.mjs build-w "$dir/native_api"

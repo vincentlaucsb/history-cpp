@@ -53,11 +53,30 @@ if (!(co_await ctx.save("expenses.csv", contents))) co_return std::unexpected(Er
 if (!(co_await ctx.update("expenses.csv", [](auto const&){return Bytes("updated");}))) co_return std::unexpected(Error::storage);
 co_return Result<void>{};
 }
-int main(){
+int main(int argc, char** argv){
+  if(argc==3){
+    auto ctx=history::Context::SqliteStorage();
+    std::string path = argv[2];
+    if(std::string(argv[1])=="write") return async::awaitable_get(ctx.save(path,path))?0:4;
+    auto doc=async::awaitable_get(ctx.open(path)).value();
+    auto rows=async::awaitable_get(doc.list()).value();
+    return rows.size()!=1 || async::awaitable_get(doc.read(rows[0].id)).value()!=path;
+  }
   namespace fs=std::filesystem;
   fs::create_directories("fixture");
   fs::current_path("fixture");
-  auto result=async::awaitable_get(examples("1850",1));
+  if(fs::exists("zip.csv")) {
+    bool zip = true;
+    for(auto ctx : {Context::ZipStorage(),Context::SqliteStorage({.track_replacements=true})}) {
+      auto doc=async::awaitable_get(ctx.open(zip?"zip.csv":"sqlite.csv")).value();
+      zip = false;
+      auto list=async::awaitable_get(doc.list()).value();
+      if(list.size()!=2 || async::awaitable_get(doc.restore(list.front().id)).value()!=Bytes("x\0\xff",3)) return 2;
+      if(!async::awaitable_get(doc.save("cpp"))) return 3;
+    }
+    return 0;
+  }
+  auto result=async::awaitable_get(examples("1850",2));
   if (!result){std::cerr<<int(result.error());return 1;}
   std::string s;
   std::ifstream("workouts.csv")>>s;

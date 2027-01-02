@@ -5,11 +5,11 @@ export class Engine {
   async spawn() {
     let worker;
     const fail = (e) => this.stop(Error(e.message || 'History worker stopped'));
-    const done = ({ id, value, error }) => {
+    const done = ({ id, value, error, code }) => {
       const callback = this.pending.get(id);
       this.pending.delete(id);
       if (!this.pending.size) worker.unref?.();
-      if (error) callback?.reject(Error(error));
+      if (error) callback?.reject(Object.assign(Error(error), { code: code ?? 'storage' }));
       else callback?.resolve(value);
     };
     if (typeof Worker === 'function') {

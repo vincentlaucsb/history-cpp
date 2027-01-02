@@ -43,3 +43,4 @@ const month = await history.open(path);
 await month.save(contents);
 assert.equal(new TextDecoder().decode(await month.read((await month.list()).at(-1)!.id)), contents);
 await Promise.all([history.dispose(),ctx.dispose()]);
+assert.equal((await readFile(path,'utf8')),contents);

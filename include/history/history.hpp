@@ -111,29 +111,31 @@ Task<Document> open_document(Store, DocumentId, Compression = {});
 } // namespace history
 namespace history {
 Compression zstd(bool references = true, bool long_distance = false);
-struct Backend {
-  enum Kind { automatic, database, archive } kind = automatic;
-  std::string location;
-};
-inline Backend zip(std::string root = {}) {
-  return {Backend::archive, std::move(root)};
-}
-inline Backend sqlite(std::string db) {
-  return {Backend::database, std::move(db)};
-}
 struct Keep {
   size_t count = 30;
 };
 inline Keep keep_last(size_t count) { return {count}; }
-struct SaveOptions {
-  Backend storage;
+struct ZipOptions {
+  std::string directory = ".history";
+  Keep retention;
+  bool track_renames = false;
+  bool deduplicate = true;
+  bool strict = false;
+};
+struct SqliteOptions {
+  std::string database;
   Compression codec;
   Keep retention;
-  bool track_renames = storage.kind != Backend::archive;
+  bool track_renames = true;
   bool deduplicate = true;
   bool track_replacements = false;
   bool strict = false;
 };
+namespace detail {
+struct Settings : SqliteOptions {
+  std::optional<std::string> directory;
+};
+} // namespace detail
 struct Outcome {
   bool saved = false;
   std::optional<Error> attention;
@@ -158,14 +160,13 @@ public:
   Task<Outcome> save(StagedFile, Write) const;
   Task<Revisions> list() const;
   Task<Bytes> read(Id) const;
+  Task<Bytes> restore(Id id) const { return read(id); }
   Task<Outcome> restore(Id, bool confirmed, Write = {}) const;
   const DocumentId &id() const;
   const std::optional<Bytes> &baseline() const;
 };
 using Transform =
     std::function<std::optional<Bytes>(const std::optional<Bytes> &)>;
-Task<File> open(std::string path, SaveOptions = {});
-Task<Outcome> save(std::string path, Bytes, SaveOptions = {});
 enum class Candidate { live, backup, staged };
 struct ArchiveCopy {
   Candidate source;
@@ -173,16 +174,14 @@ struct ArchiveCopy {
   bool valid;
 };
 class Context {
-  SaveOptions options;
+  detail::Settings options;
+  explicit Context(detail::Settings o) : options(std::move(o)) {}
 
 public:
-  explicit Context(SaveOptions o = {}) : options(std::move(o)) {}
-  Task<File> open(std::string path) const {
-    return history::open(std::move(path), options);
-  }
-  Task<Outcome> save(std::string path, Bytes b) const {
-    return history::save(std::move(path), std::move(b), options);
-  }
+  static Context ZipStorage(ZipOptions = {});
+  static Context SqliteStorage(SqliteOptions = {});
+  Task<File> open(std::string path) const;
+  Task<Outcome> save(std::string path, Bytes b) const;
   Task<std::vector<ArchiveCopy>> inspect_archives(std::string path) const;
   Task<Outcome> recover(std::string path, Candidate source,
                         bool confirmed) const;

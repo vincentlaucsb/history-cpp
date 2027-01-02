@@ -7,7 +7,7 @@ const { chromium } = createRequire(import.meta.url)('playwright-core');
 const requests = [];
 const server = createServer(async (req, res) => {
   if (req.url === '/') return res.end('<!doctype html><title>External ZIP consumer</title>');
-  if (!['/index.mjs', '/runtime.mjs', '/engine.mjs'].includes(req.url))
+  if (!['/index.mjs', '/host.mjs', '/coordinator.mjs', '/runtime.mjs', '/engine.mjs'].includes(req.url))
     return res.writeHead(404).end();
   requests.push(req.url);
   res.setHeader('Content-Type', 'text/javascript');
@@ -63,7 +63,7 @@ try {
     return result;
   });
   assert.deepEqual(result, ['185', ['local', 'local', 'restore']]);
-  assert.equal(requests.length, 3);
+  assert.equal(requests.length, 5);
   console.log('Chrome offline reopen and restore passed');
 } finally {
   await browser?.close();

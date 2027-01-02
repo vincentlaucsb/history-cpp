@@ -1,12 +1,13 @@
 #include "archive.hpp"
 #include <async/awaitable_get.h>
+#include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <fstream>
 #include <history/filesystem.hpp>
 #include <history/sqlite.hpp>
 #include <mutex>
 #include <random>
+#include <thread>
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
@@ -15,7 +16,7 @@ namespace history {
 namespace fs = std::filesystem;
 using namespace portable;
 struct BoundState {
-  SaveOptions options;
+  detail::Settings options;
   fs::path path, archive;
   std::optional<Bytes> bytes;
   std::optional<Observation> token;
@@ -92,19 +93,38 @@ void replace(const fs::path &path, const Bytes &bytes,
 #endif
   }
 }
-fs::path database() {
-  if (auto p = std::getenv("HISTORY_HOME"); p && *p)
-    return fs::u8path(p) / "history.db";
-#ifdef _WIN32
-  if (auto p = std::getenv("LOCALAPPDATA"))
-    return fs::path(p) / "history.cpp" / "history.db";
-#else
-  if (auto p = std::getenv("XDG_STATE_HOME"))
-    return fs::path(p) / "history.cpp" / "history.db";
-  if (auto p = std::getenv("HOME"))
-    return fs::path(p) / ".local/state/history.cpp/history.db";
-#endif
-  throw Error::missing_store;
+// The same sibling directory is used by Node. Only cooperating writers take
+// this lock. Never steal a lock after a timeout or an interrupted publication.
+struct Writer {
+  fs::path lock;
+  explicit Writer(const fs::path &store) : lock(store) {
+    fs::create_directories(store.parent_path());
+    lock += ".lock";
+    for (int i = 0; !fs::create_directory(lock); ++i) {
+      if (i == 500)
+        throw Error::busy;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  }
+  Writer(const Writer &) = delete;
+  ~Writer() {
+    std::error_code ec;
+    fs::remove(lock, ec);
+  }
+};
+void protect(const fs::path &path, const fs::path &store) {
+  auto p = fs::weakly_canonical(path);
+  auto target = fs::weakly_canonical(store);
+  auto name = utf(path.filename());
+  if (p == target || name.find(".history-") != std::string::npos ||
+      (fs::exists(path) && fs::exists(store) && fs::equivalent(path, store)))
+    throw Error::incompatible;
+  for (auto &part : p)
+    if (part == ".history")
+      throw Error::incompatible;
+  if (fs::is_symlink(store.parent_path()) || fs::is_symlink(store) ||
+      (fs::exists(store) && !fs::is_regular_file(store)))
+    throw Error::incompatible;
 }
 void refresh(BoundState &s) {
   s.token = observe(s.path);
@@ -150,7 +170,8 @@ void stage(BoundState &s, const Bytes &b, Origin origin) {
   s.staged = std::move(image);
   if (!s.image.empty()) {
     auto bak = suffix(s.archive, ".bak");
-    replace(bak, s.image, contents(bak));
+    auto before = contents(bak);
+    replace(bak, s.image, before);
     if (contents(bak) != s.image)
       throw Error::storage;
   }
@@ -170,20 +191,26 @@ void install(BoundState &s) {
   s.staged = {};
 }
 void locate(BoundState &s) {
-  auto root = s.options.storage.location.empty()
-                  ? s.path.parent_path()
-                  : fs::absolute(fs::u8path(s.options.storage.location));
-  auto rel = s.path.lexically_relative(root);
-  if (rel.empty() || *rel.begin() == "..")
+  auto folder = fs::u8path(*s.options.directory);
+  if (folder.empty())
     throw Error::incompatible;
-  s.id = utf(rel);
-  s.archive = root / ".history" / rel;
-  s.archive.replace_extension(".zip");
+  s.id = utf(s.path.filename());
+  s.archive =
+      (s.path.parent_path() / folder / s.path.filename()).lexically_normal();
+  s.archive += ".zip";
+  protect(s.path, s.archive);
+  if (s.path.parent_path() == s.archive.parent_path() &&
+      utf(s.path.filename()).find(".zip") != std::string::npos)
+    throw Error::incompatible;
 }
 void load_zip(BoundState &s) {
   locate(s);
-  fs::create_directories(s.archive.parent_path());
+  Writer writer(s.archive);
   auto live = contents(s.archive);
+  auto legacy = s.archive.parent_path() / s.path.filename();
+  legacy.replace_extension(".zip");
+  if (!live && legacy != s.archive && fs::exists(legacy))
+    throw Error::review;
   if (live && inspect(*live, true))
     s.image = std::move(*live);
   else if (auto bak = contents(suffix(s.archive, ".bak"))) {
@@ -205,17 +232,23 @@ void load_zip(BoundState &s) {
 #endif
 void load_database(BoundState &s) {
 #ifdef HISTORY_HAS_SQLITE
-  auto path = s.options.storage.location.empty()
-                  ? database()
-                  : fs::u8path(s.options.storage.location);
-  if (path.has_parent_path())
-    fs::create_directories(path.parent_path());
+  auto path = s.options.database.empty()
+                  ? s.path.parent_path() / ".history" / "history.db"
+                  : fs::u8path(s.options.database);
+  protect(s.path, path);
+  if (utf(s.path).starts_with(utf(path) + "-") ||
+      utf(s.path).starts_with(utf(path) + "."))
+    throw Error::incompatible;
+  s.archive = path;
+  Writer writer(path);
+  if (fs::exists(path) && !fs::file_size(path))
+    throw Error::incompatible;
   s.store = checked(sqlite_store(utf(path)));
 #ifdef HISTORY_HAS_ZSTD
   if (!s.options.codec)
     s.options.codec = zstd();
 #else
-  if (s.options.storage.kind == Backend::automatic)
+  if (!s.options.codec)
     throw Error::incompatible;
 #endif
   if (s.token) {
@@ -272,14 +305,14 @@ void load_database(BoundState &s) {
   throw Error::incompatible;
 #endif
 }
-File bind(std::string path, SaveOptions opts) {
+File bind(std::string path, detail::Settings opts) {
   if (path.empty() || !opts.retention.count || opts.strict)
     throw Error::incompatible;
   auto s = std::make_shared<BoundState>();
   s->options = opts;
   s->path = fs::absolute(fs::u8path(path)).lexically_normal();
   refresh(*s);
-  if (opts.storage.kind == Backend::archive) {
+  if (opts.directory) {
 #ifdef HISTORY_HAS_ZIP
     if (opts.codec || opts.track_renames || opts.retention.count > 4096)
       throw Error::incompatible;
@@ -320,6 +353,9 @@ Outcome publish(BoundState &s, Bytes b, Write w,
     throw Error::incompatible;
   if (s.options.deduplicate && s.bytes == b)
     return {};
+  Writer writer(s.archive);
+  if (!unchanged(s))
+    throw Error::conflict;
   Id pending = 0;
   if (s.doc)
     pending = wait(s.doc->commit(b, {Origin::pending}, w.cancel)).id;
@@ -398,17 +434,32 @@ template <class F> auto guarded(F fn) -> Task<decltype(fn())> {
   }
 }
 } // namespace
-Task<File> open(std::string path, SaveOptions opts) {
-  return guarded([&] { return bind(path, opts); });
+Context Context::ZipStorage(ZipOptions opts) {
+  detail::Settings s;
+  s.directory = std::move(opts.directory);
+  s.retention = opts.retention;
+  s.track_renames = opts.track_renames;
+  s.deduplicate = opts.deduplicate;
+  s.strict = opts.strict;
+  return Context(std::move(s));
 }
-Task<Outcome> save(std::string path, Bytes b, SaveOptions opts) {
-  return guarded([&] { return wait(bind(path, opts).save(std::move(b))); });
+Context Context::SqliteStorage(SqliteOptions opts) {
+  if (!opts.database.empty())
+    opts.database =
+        utf(fs::absolute(fs::u8path(opts.database)).lexically_normal());
+  return Context({std::move(opts), std::nullopt});
+}
+Task<File> Context::open(std::string path) const {
+  return guarded([&] { return bind(path, options); });
+}
+Task<Outcome> Context::save(std::string path, Bytes b) const {
+  return guarded([&] { return wait(bind(path, options).save(std::move(b))); });
 }
 Task<std::vector<ArchiveCopy>>
 Context::inspect_archives(std::string path) const {
   return guarded([&]() -> std::vector<ArchiveCopy> {
 #ifdef HISTORY_HAS_ZIP
-    if (options.storage.kind != Backend::archive || path.empty())
+    if (!options.directory || path.empty())
       throw Error::incompatible;
     BoundState s;
     s.options = options;
@@ -435,11 +486,14 @@ Task<Outcome> Context::recover(std::string path, Candidate source,
 #ifdef HISTORY_HAS_ZIP
     if (!confirmed)
       throw Error::declined;
-    auto copies = wait(inspect_archives(path));
+    if (!options.directory)
+      throw Error::incompatible;
     BoundState s;
     s.options = options;
     s.path = fs::absolute(fs::u8path(path)).lexically_normal();
     locate(s);
+    Writer writer(s.archive);
+    auto copies = wait(inspect_archives(path));
     std::optional<Bytes> live;
     const Bytes *chosen = nullptr;
     for (auto &copy : copies) {

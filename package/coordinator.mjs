@@ -21,41 +21,71 @@ export function keepLast(count) {
     throw RangeError('Retention must be 1–4096');
   return count;
 }
-export class ZipStorage {
-  constructor(root = '') {
-    this.root = root ? root + '/' : '';
-  }
-  path(path) {
-    if (
-      !path.startsWith(this.root) ||
-      path.includes('\\') ||
-      path.split('/').some((x) => !x || x === '..' || x === '.' || x === '.history')
-    )
-      fail('Expected a relative document under the configured root');
-    return this.root + '.history/' + path.slice(this.root.length).replace(/\.[^./]+$/, '') + '.zip';
-  }
-}
+import { nodeHost } from './host.mjs';
+import { catalog } from './engine.mjs';
 
-export class HistoryContext {
+export class Coordinator {
   engine = new Engine();
-  constructor({ filesystem, storage, retention = 30, trackRenames = false, strict = false }) {
-    if (trackRenames) fail('Portable ZIP keys are fixed paths');
+  constructor({
+    filesystem,
+    database,
+    directory,
+    retention = 30,
+    trackRenames = catalog,
+    strict = false,
+  } = {}) {
+    if (!catalog && trackRenames) fail('Portable ZIP keys are fixed paths');
+    if (catalog ? directory !== undefined : database !== undefined) fail('Invalid backend option');
+    if (!filesystem) {
+      filesystem = nodeHost();
+      this.paths = filesystem.path;
+    }
+    if (database === '' || directory === '') fail('Empty history location');
+    this.database = database && this.paths ? this.paths.resolve(database) : database;
+    this.directory = directory ?? '.history';
+    this.trackRenames = trackRenames;
     if (strict && (!filesystem.lock || !filesystem.replace || !filesystem.create))
       fail('Strict saves require locking, conditional replace and exclusive create');
     this.fs = filesystem;
-    this.storage = storage;
     this.keep = keepLast(retention);
+  }
+  normalize(path) {
+    if (typeof path !== 'string' || !path || path.includes('\0')) fail('Invalid path');
+    if (this.paths) path = this.paths.resolve(path);
+    else if (path.includes('\\') || path.split('/').some((x) => !x || x === '.' || x === '..'))
+      fail('Expected a normalized relative path');
+    if (path.split(/[\\/]/).includes('.history') || path.includes('.history-'))
+      fail('Cannot track history artifacts', 'incompatible');
+    return path;
+  }
+  location(path) {
+    const p = this.paths;
+    const i = path.lastIndexOf('/');
+    const store = p
+      ? catalog
+        ? (this.database ?? p.join(p.dirname(path), '.history', 'history.db'))
+        : p.resolve(p.dirname(path), this.directory, p.basename(path) + '.zip')
+      : catalog
+        ? (this.database ?? path.slice(0, i + 1) + '.history/history.db')
+        : path.slice(0, i + 1) + this.directory + '/' + path.slice(i + 1) + '.zip';
+    if (path === store || path.startsWith(store + '.') || path.startsWith(store + '-'))
+      fail('Storage path collision', 'incompatible');
+    return store;
+  }
+  call(path, op, image, extra) {
+    if (image?.length === 0) fail('Empty history file', 'corrupt');
+    return this.engine.call(op, image, { path: this.normalize(path), ...extra });
   }
   async dispose() {
     this.engine.stop();
   }
   async run(path, fn) {
-    const key = this.storage.path(path);
+    const key = this.location(path);
     const pending = (tails.get(key) ?? Promise.resolve())
       .catch(() => {})
       .then(() => {
         if (this.engine.closed) fail('History context disposed');
-        return this.fs.lock ? this.fs.lock(path, fn) : fn();
+        return this.fs.lock ? this.fs.lock(this.paths ? key : path, fn) : fn();
       });
     tails.set(key, pending);
     try {
@@ -64,15 +94,41 @@ export class HistoryContext {
       if (tails.get(key) === pending) tails.delete(key);
     }
   }
+  async relink(previous, path, confirmed) {
+    if (!catalog || confirmed !== true) fail('Confirm SQLite relink', 'declined');
+    previous = this.normalize(previous);
+    path = this.normalize(path);
+    return this.run(path, async () => {
+      const store = this.location(path),
+        old = await this.fs.read(store);
+      if (!old || !(await this.fs.read(path))) fail('Missing file or catalog');
+      const moved = await this.call(path, 'move', old, { previous });
+      await this.put(store, moved, old);
+    });
+  }
+  // Only copy a verified archive on explicit request. Preserve the original.
+  async importArchive(path, source, confirmed) {
+    if (catalog || confirmed !== true) fail('Confirm ZIP import', 'declined');
+    path = this.normalize(path);
+    return this.run(path, async () => {
+      const archive = this.location(path);
+      if ((await this.inspect(path)).length) fail('Existing history requires review', 'review');
+      const bytes = await this.fs.read(source);
+      if (!bytes) fail('Missing original archive');
+      await this.call(path, 'verify', bytes);
+      await this.put(archive, bytes);
+    });
+  }
   async inspect(path) {
-    const archive = this.storage.path(path),
+    path = this.normalize(path);
+    const archive = this.location(path),
       results = [];
     for (const [source, suffix] of Object.entries(names)) {
       const value = await this.fs.read(archive + suffix);
       if (value === undefined) continue;
       let valid = true;
       try {
-        await this.engine.call('verify', value);
+        await this.call(path, 'verify', value);
       } catch {
         valid = false;
       }
@@ -81,7 +137,8 @@ export class HistoryContext {
     return results;
   }
   async image(path, source) {
-    const archive = this.storage.path(path);
+    path = this.normalize(path);
+    const archive = this.location(path);
     if (source !== undefined) {
       if (!Object.hasOwn(names, source)) fail('Invalid recovery source');
       return this.fs.read(archive + names[source]);
@@ -89,7 +146,7 @@ export class HistoryContext {
     const live = await this.fs.read(archive);
     if (live !== undefined) {
       try {
-        await this.engine.call('list', live);
+        await this.call(path, 'list', live);
         return live;
       } catch (e) {
         if (!(await this.fs.read(archive + '.bak'))) throw e;
@@ -99,20 +156,21 @@ export class HistoryContext {
   }
   async list(path, source) {
     const image = await this.image(path, source);
-    return image === undefined ? [] : this.engine.call('list', image);
+    return image === undefined ? [] : this.call(path, 'list', image);
   }
   async read(path, id, source) {
     const image = await this.image(path, source);
     if (image === undefined || !Number.isSafeInteger(id) || id < 1) fail('Missing revision');
-    return this.engine.call('read', image, { id });
+    return this.call(path, 'read', image, { id });
   }
   async recover(path, source, confirmed) {
-    if (!confirmed) fail('Recovery requires confirmation');
+    path = this.normalize(path);
+    if (confirmed !== true) fail('Recovery requires confirmation');
     return this.run(path, async () => {
-      const archive = this.storage.path(path);
+      const archive = this.location(path);
       const image = await this.image(path, source);
       if (!image) fail('Missing candidate');
-      await this.engine.call('verify', image);
+      await this.call(path, 'verify', image);
       const current = await this.fs.read(archive);
       if (!equal(current, image)) {
         if (current) await this.put(archive + '.rejected-' + Date.now(), current);
@@ -135,20 +193,28 @@ export class HistoryContext {
     if (!equal(await fs.read(path), bytes)) fail('Verification failed for ' + path, 'uncertain');
   }
   async stage(path, old, input, origin) {
-    const archive = this.storage.path(path);
+    const archive = this.location(path);
     const ext = path.match(/\.[a-zA-Z0-9]{1,11}$/)?.[0] ?? '.bin';
-    const image = await this.engine.call('append', old, { input, origin, ext, keep: this.keep });
-    await this.engine.call('verify', image);
+    const image = await this.call(path, 'append', old, { input, origin, ext, keep: this.keep });
+    await this.call(path, 'verify', image);
     if (!equal(await this.fs.read(archive), old)) conflict();
     if (old) await this.put(archive + '.bak', old, await this.fs.read(archive + '.bak'));
     await this.put(archive + '.next', image);
     return { archive, image, old };
   }
-  async install({ archive, image, old }) {
+  async install({ archive, image, old }, path) {
     const fs = this.fs,
       next = archive + '.next',
       previous = archive + '.old';
     if (!equal(await fs.read(next), image) || !equal(await fs.read(archive), old)) conflict();
+    if (catalog && this.paths && this.trackRenames) {
+      const identity = await fs.identity(path);
+      if (identity) {
+        const identified = await this.call(path, 'identify', image, { identity });
+        await this.put(next, identified, image);
+        image = identified;
+      }
+    }
     if (fs.publishArchive) {
       await fs.publishArchive(next, archive, old);
       if (!equal(await fs.read(archive), image)) fail('Archive publication uncertain', 'uncertain');
@@ -169,31 +235,50 @@ export class HistoryContext {
   }
   async baseline(path) {
     const fs = this.fs,
-      archive = this.storage.path(path);
+      archive = this.location(path);
+    if (catalog && ((await fs.read(archive + '-wal')) || (await fs.read(archive + '-journal'))))
+      fail('Close the database and checkpoint it before importing', 'busy');
     const before = await fs.read(path);
-    const old = await fs.read(archive);
+    let old = await fs.read(archive);
     if (
       (await fs.read(archive + '.next')) ||
       (await fs.read(archive + '.old')) ||
       (!old && (await fs.read(archive + '.bak')))
     )
       fail('Interrupted history write. Inspect recovery candidates before saving.', 'review');
+    if (old && before && catalog && this.paths && this.trackRenames) {
+      const identity = await fs.identity(path);
+      const previous =
+        identity && (await this.call(path, 'candidate', old, { identity, input: before }));
+      if (previous) {
+        if (
+          (await fs.identity(previous)) !== undefined ||
+          (await fs.identity(path)) !== identity ||
+          !equal(await fs.read(path), before)
+        )
+          fail('Ambiguous move', 'review');
+        const moved = await this.call(path, 'move', old, { previous });
+        await this.put(archive, moved, old);
+        old = moved;
+      }
+    }
     let same = false;
     if (old) {
-      const rows = await this.engine.call('verify', old);
-      if (before && rows.at(-1).size === before.length)
-        same = equal(before, await this.engine.call('read', old, { id: rows.at(-1).id }));
+      const rows = await this.call(path, 'verify', old);
+      if (before && rows.at(-1)?.size === before.length)
+        same = equal(before, await this.call(path, 'read', old, { id: rows.at(-1).id }));
     }
     if (!equal(await fs.read(path), before)) conflict();
     if (before === undefined || same) return { before, old };
     const stage = await this.stage(path, old, before, old ? 2 : 0);
-    await this.install(stage);
+    await this.install(stage, path);
     return { before, old: stage.image };
   }
   async write(path, make, opts = {}, bound, origin = 1) {
+    path = this.normalize(path);
     return this.run(path, async () => {
       abort(opts.signal);
-      if (bound?.archive && !equal(await this.fs.read(this.storage.path(path)), bound.archive))
+      if (bound?.archive && !equal(await this.fs.read(this.location(path)), bound.archive))
         conflict();
       const { before, old } = await this.baseline(path);
       if (bound && !equal(bound.bytes, before)) conflict();
@@ -235,7 +320,7 @@ export class HistoryContext {
       }
       if (bound) bound.bytes = desired;
       try {
-        await this.install(stage);
+        await this.install(stage, path);
         return { saved: true };
       } catch (e) {
         return { saved: true, attention: 'File saved. History needs attention. ' + String(e) };
@@ -243,24 +328,27 @@ export class HistoryContext {
     });
   }
   async preview(path, id, source = 'live') {
+    path = this.normalize(path);
     return this.run(path, async () => {
       const bytes = await this.fs.read(path);
       const image = await this.image(path, source);
       if (!image || !Number.isSafeInteger(id) || id < 1) fail('Missing revision');
-      const data = await this.engine.call('read', image, { id });
+      const data = await this.call(path, 'read', image, { id });
       if (!equal(await this.fs.read(path), bytes)) conflict();
       const bound = { bytes, archive: image };
       return {
         data: copy(data),
         missing: bytes === undefined,
         restore: async (confirmed) => {
-          if (!confirmed || source !== 'live') fail('Confirm restore from a committed archive');
+          if (confirmed !== true || source !== 'live')
+            fail('Confirm restore from a committed archive');
           return this.write(path, () => data, {}, bound, 3);
         },
       };
     });
   }
   async open(path) {
+    path = this.normalize(path);
     const state = await this.run(path, () => this.baseline(path));
     const bound = { bytes: state.before };
     return {
@@ -271,7 +359,8 @@ export class HistoryContext {
       list: () => this.list(path),
       read: (id) => this.read(path, id),
       restore: async (id, confirmed) => {
-        if (!confirmed) fail('Restore requires confirmation');
+        if (confirmed === undefined) return this.read(path, id);
+        if (confirmed !== true) fail('Restore requires confirmation');
         const b = await this.read(path, id);
         return this.write(path, () => b, {}, bound, 3);
       },
@@ -289,7 +378,7 @@ export class HistoryContext {
     );
   }
   async restore(path, id, confirmed) {
-    if (!confirmed) fail('Restore requires confirmation');
+    if (confirmed !== true) fail('Restore requires confirmation');
     return (await this.open(path)).restore(id, true);
   }
 }

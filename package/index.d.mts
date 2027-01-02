@@ -10,15 +10,11 @@ export interface Filesystem {
   replace?(path: string, previous: Uint8Array | undefined, bytes: Uint8Array): Promise<void>;
   lock?<T>(path: string, fn: () => Promise<T>): Promise<T>;
 }
-export class ZipStorage {
-  constructor(root?: string);
-  path(path: string): string;
-}
 export function keepLast(count: number): number;
 export interface Revision {
   id: number;
   time: number;
-  origin: 'initial' | 'external' | 'local' | 'restore';
+  origin: 'initial' | 'external' | 'local' | 'restore' | 'pending';
   size: number;
   compressed: number;
 }
@@ -36,17 +32,21 @@ export interface BoundDocument {
   save(bytes: Data, options?: SaveOptions): Promise<Outcome>;
   list(): Promise<Revision[]>;
   read(id: number): Promise<Uint8Array>;
+  restore(id: number): Promise<Uint8Array>;
   restore(id: number, confirmed: boolean): Promise<Outcome>;
 }
 export type Candidate = 'live' | 'backup' | 'staged' | 'previous';
-export class HistoryContext {
-  constructor(options: {
-    filesystem: Filesystem;
-    storage: ZipStorage;
+export function open(path: string): Promise<BoundDocument>;
+export function save(path: string, data: Data, options?: SaveOptions): Promise<Outcome>;
+export class Context {
+  constructor(options?: {
+    filesystem?: Filesystem;
+    directory?: string;
     retention?: number;
     trackRenames?: false;
     strict?: boolean;
   });
+  importArchive(path: string, source: string, confirmed: boolean): Promise<void>;
   preview(
     path: string,
     id: number,

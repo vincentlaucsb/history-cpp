@@ -1,6 +1,6 @@
 # File saves and portable archives
 
-A file handle binds one spelling and one observed state. The default native build for these calls enables HISTORY_FILESYSTEM, HISTORY_SQLITE and HISTORY_ZSTD. The persistent catalog is HISTORY_HOME/history.db when set. Otherwise it uses %LOCALAPPDATA%/history.cpp/history.db on Windows and $XDG_STATE_HOME/history.cpp/history.db or ~/.local/state/history.cpp/history.db on Unix. A store error fails the operation. The default policy follows verified moves, compares bytes and keeps the last 30 revisions. The SQLite schema and low-level API are unchanged. Existing longer histories can be pruned on opening, so back them up before enabling automatic retention.
+A bound file retains its resolved path and observed bytes. Defaults use a .history directory inside the source parent. ZIP preserves the filename and appends .zip. SQLite shares history.db in that directory. The default retention is 30. Back up longer histories before opening them. See [migration](migration.md) for earlier locations.
 
 ## Working files
 
@@ -12,7 +12,7 @@ SQLite stores a pending revision before replacement. On reopen, a byte-matching 
 
 ## ZIP model
 
-Enable HISTORY_ZIP and link history::zip. This is a per-path snapshot format with no cross-document transaction or shared catalog token. It uses an independent generation per document. It does not implement the atomic Storage::apply interface. Explicit ZIP rejects outer codecs and automatic rename tracking. Keep unique stems within each directory. For a native root pass history::zip(root), or omit the root for a sibling .history directory. JS ZipStorage(root) uses normalized relative paths under one host adapter. Rep Journal maps Journal/Workouts/2027-01.csv to Journal/.history/Workouts/2027-01.zip. Moving the journal moves its archives too. To rename a month outside the app, preserve the original archive separately.
+Enable HISTORY_ZIP and link history::zip. Each ZIP has its own generation. There is no cross-document transaction. Automatic rename following is unsupported. Rep Journal uses Workouts/.history/2027-01.csv.zip. Preserve archives separately before renaming a month.
 
 The first line of manifest.tsv gives the format, generation and extension. The remaining table records increasing stable IDs, UTC milliseconds, origin, original byte length, CRC32 and XXH3-128. Each revisions/000001.csv member is independently deflated. Unusable extensions become .bin. No password or encryption is applied. Integrity checks detect damage, not malicious substitution. Keep private archives out of public shares. Limits are 4,096 retained members, 128 MiB per file and archive, and 1 MiB of manifest. Leave enough RAM for whole images and copies. Listing checks headers and the manifest. Verification checks every payload. Pruning copies retained compressed members with miniz and drops old members. A .bak file may retain older data after pruning.
 
@@ -27,22 +27,20 @@ JS needs asynchronous read, write, rename and remove. Only undefined indicates a
 With the software unavailable, open the ZIP or a copy of the .bak in a normal extractor. Read manifest.tsv and extract the required member to a separate file. For example, on a Unix shell run
 
 ```sh
-unzip -t .history/Workouts/2027-01.zip
-unzip -p .history/Workouts/2027-01.zip revisions/000001.csv > recovered.csv
+unzip -t Workouts/.history/2027-01.csv.zip
+unzip -p Workouts/.history/2027-01.csv.zip revisions/000001.csv > recovered.csv
 ```
 
-## Offline package
+## Offline packages
 
-With Emscripten 6.0.0 active, from the repository root run
+With Emscripten 6.0.0 and Node 24+ run the following from the repository root.
 
 ```sh
-emcmake cmake -S . -B build-zip -G Ninja -DHISTORY_ZIP=ON -DHISTORY_TESTS=OFF -DCMAKE_BUILD_TYPE=Release
-cmake --build build-zip
-node package/build.mjs build-zip
+emcmake cmake -S . -B build-w -DCMAKE_BUILD_TYPE=Release -DHISTORY_ZIP=ON -DHISTORY_SQLITE=ON -DHISTORY_ZSTD=ON -DSQLITE_OMIT_LOAD_EXTENSION=ON -DHISTORY_TESTS=OFF
+cmake --build build-w --target portable catalog --parallel
+node package/build.mjs build-w
+npm pack ./build-w/zip
+npm pack ./build-w/sqlite
 ```
 
-Install the generated build-zip/package directory locally. The embedded worker includes all executable bytes. Node uses worker_threads. Browsers require Blob workers and WebAssembly. No SQLite, Zstd, IndexedDB or native filesystem is linked in this configuration. An existing IndexedDB demo database remains separate. Export its raw revisions explicitly to migrate data. No automatic migration or history reconciliation is attempted.
-
-On Windows x64 the clean build measured 103,968 raw / 45,540 gzip / 38,665 Brotli bytes for WASM and 38,325 / 10,442 / 9,473 for loader JS. The embedded engine module measured 177,775 / 70,034 / 60,916 including base64 and the bridge. Compression used Node defaults. Recheck after toolchain changes.
-
-For the CMake source SDK run cmake --install build --component sources --prefix sdk. Enable the desired options before including sdk/share/history.cpp/history.cmake. This compiles against consumer targets or the same pinned source dependencies. The SDK does not bundle those dependencies.
+The two packages contain separate offline workers. Node uses worker_threads and the default filesystem. Blob workers require host permission and a filesystem adapter. The SQLite engine opens a private scratch image for each operation, closes SQLite and publishes the verified bytes back to the host. It cannot coordinate live native connections, uncheckpointed journals or writers bypassing the lock. Never mix concurrent native and JS clients. A lock directory left by process termination requires explicit inspection. Stop all writers, back up the files and check for staged data before removing a stale lock. A synced folder may expose old bytes to other devices. A folder name starting with a dot provides no access control or sync exclusion.

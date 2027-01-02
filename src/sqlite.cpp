@@ -21,7 +21,22 @@ struct Sqlite final : Storage {
   Sqlite(const std::string &path, bool create)
       : db(path, SQLite::OPEN_READWRITE | (create ? SQLite::OPEN_CREATE : 0),
            500) {
-    if (SQLite::getLibVersionNumber() >= 3051003) {
+    // Reject a foreign database before changing its journal mode or schema.
+    auto tables = db.execAndGet("SELECT count(*) FROM sqlite_master WHERE "
+                                "type='table' AND name NOT LIKE 'sqlite_%'")
+                      .getInt();
+    if (tables && (tables != 2 ||
+                   db.execAndGet("SELECT count(*) FROM sqlite_master WHERE "
+                                 "type='table' AND name IN ('objects','state')")
+                           .getInt() != 2))
+      throw Error::incompatible;
+#ifdef __EMSCRIPTEN__
+    constexpr bool wal =
+        false; // The worker publishes one closed database image.
+#else
+    const bool wal = SQLite::getLibVersionNumber() >= 3051003;
+#endif
+    if (wal) {
       if (db.execAndGet("PRAGMA journal_mode=WAL").getString() != "wal")
         throw Error::storage;
     } else if (db.execAndGet("PRAGMA journal_mode=DELETE").getString() !=

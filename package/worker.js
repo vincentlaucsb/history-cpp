@@ -3,8 +3,30 @@ const ready = createZIP({
 });
 self.onmessage = async ({ data: { id, job } }) => {
   try {
-    const value = (await ready).processZip(job);
-    if (typeof value === 'number') throw Error('ZIP rejected (' + value + ')');
+    const value = (await ready).execute(job);
+    if (typeof value === 'number')
+      return self.postMessage({
+        id,
+        error: 'History operation rejected (' + value + ')',
+        code: [
+          'missing_store',
+          'missing_object',
+          'missing_file',
+          'conflict',
+          'busy',
+          'format',
+          'codec',
+          'corrupt',
+          'storage',
+          'cancelled',
+          'unavailable',
+          'review',
+          'limit',
+          'incompatible',
+          'uncertain',
+          'declined',
+        ][value],
+      });
     self.postMessage({ id, value }, value instanceof Uint8Array ? [value.buffer] : []);
   } catch (e) {
     self.postMessage({ id, error: String(e) });
