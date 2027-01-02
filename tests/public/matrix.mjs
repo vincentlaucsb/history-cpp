@@ -26,6 +26,18 @@ if (action === 'writer') {
   assert.equal(decode(await doc.read(rows.at(-1).id)), 'cpp');
 } else {
   const ctx = new Context();
+  // The archive published during predecessor capture can include a new file identity.
+  const path = 'preexisting.csv';
+  await writeFile(path, 'before');
+  await ctx.save(path, 'after');
+  await writeFile(path, 'external');
+  await ctx.save(path, 'saved');
+  const existing = await ctx.open(path);
+  const versions = await existing.list();
+  assert.deepEqual(
+    await Promise.all(versions.map(async ({ id }) => decode(await existing.read(id)))),
+    ['before', 'after', 'external', 'saved'],
+  );
   const files = [
     'Documents/workouts.csv',
     'Documents/expenses.csv',

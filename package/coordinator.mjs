@@ -232,6 +232,7 @@ export class Coordinator {
       if (!equal(await fs.read(archive), image)) fail('Archive publication uncertain', 'uncertain');
       if (old) await fs.remove(previous);
     }
+    return image;
   }
   async baseline(path) {
     const fs = this.fs,
@@ -271,8 +272,7 @@ export class Coordinator {
     if (!equal(await fs.read(path), before)) conflict();
     if (before === undefined || same) return { before, old };
     const stage = await this.stage(path, old, before, old ? 2 : 0);
-    await this.install(stage, path);
-    return { before, old: stage.image };
+    return { before, old: await this.install(stage, path) };
   }
   async write(path, make, opts = {}, bound, origin = 1) {
     path = this.normalize(path);
